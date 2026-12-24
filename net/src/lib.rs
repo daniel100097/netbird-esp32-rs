@@ -13,7 +13,7 @@ use embassy_futures::select::{Either, select};
 use embassy_sync::{blocking_mutex::raw::NoopRawMutex, signal::Signal};
 use embassy_time::{Duration, Instant, with_timeout};
 use embedded_io_async::{ErrorType, Read, Write};
-use embedded_tls::{Aes128GcmSha256, TlsConfig, TlsConnection, TlsContext};
+use embedded_tls::{Aes128GcmSha256, FlushPolicy, TlsConfig, TlsConnection, TlsContext};
 use netbird_core::node::Node;
 
 /// The largest record that a server may send, with its header and tag.
@@ -86,6 +86,8 @@ impl Shared {
         let (mut read_buffer, mut write_buffer) = (vec![0; READ_BUFFER], vec![0; WRITE_BUFFER]);
         let mut tls: TlsConnection<_, Aes128GcmSha256> =
             TlsConnection::new(Halves(&halves), &mut read_buffer, &mut write_buffer);
+        // Flushing the socket would wait until the server has acknowledged everything.
+        tls.set_flush_policy(FlushPolicy::Relaxed);
         let host = String::from(self.node.borrow().host());
         let protocols: &[&[u8]] = if kind == Kind::Management { &[b"h2"] } else { &[b"http/1.1"] };
         let config = TlsConfig::new().with_server_name(&host).with_alpn(protocols).enable_rsa_signatures();
