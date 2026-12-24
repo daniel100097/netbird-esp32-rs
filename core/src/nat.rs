@@ -51,7 +51,8 @@ impl Nat {
     /// Rewrites a packet from a peer so that it comes from `wan`. `false`: it cannot be forwarded.
     pub fn outbound(&mut self, now: u64, wan: Ip, packet: &mut [u8]) -> bool {
         // ponytail: fragments are dropped, they would need reassembly to find their port.
-        let Some(header) = ip::header_len(packet).filter(|_| !ip::is_fragment(packet) && packet[8] > 1) else {
+        let Some(header) = ip::header_len(packet).filter(|_| !ip::is_fragment(packet) && packet[8] > 1)
+        else {
             return false;
         };
         let protocol = packet[9];
@@ -63,7 +64,10 @@ impl Nat {
         };
         let inside = (ip::source(packet), ip::port(packet, from));
         // The identifier of a ping plays the part of our port only.
-        let remote = (ip::destination(packet), if protocol == ICMP { 0 } else { ip::port(packet, to) });
+        let remote = (
+            ip::destination(packet),
+            if protocol == ICMP { 0 } else { ip::port(packet, to) },
+        );
 
         let same = |e: &&mut Entry| e.protocol == protocol && e.inside == inside && e.remote == remote;
         let port = if let Some(entry) = self.entries.iter_mut().find(same) {
@@ -71,7 +75,14 @@ impl Nat {
             entry.port
         } else {
             let port = self.free_port(now, protocol, inside);
-            self.entries.push(Entry { protocol, inside, remote, port, used: now, closing: false });
+            self.entries.push(Entry {
+                protocol,
+                inside,
+                remote,
+                port,
+                used: now,
+                closing: false,
+            });
             port
         };
         self.note_end(protocol, port, remote, packet, header);
@@ -84,7 +95,9 @@ impl Nat {
     fn free_port(&mut self, now: u64, protocol: u8, inside: (Ip, u16)) -> u16 {
         self.tick(now);
         if self.entries.len() >= ENTRIES {
-            let oldest = (0..self.entries.len()).min_by_key(|&i| self.entries[i].used).unwrap();
+            let oldest = (0..self.entries.len())
+                .min_by_key(|&i| self.entries[i].used)
+                .unwrap();
             self.entries.swap_remove(oldest);
         }
         let used = self.entries.iter().filter(|e| e.protocol == protocol);
@@ -126,8 +139,10 @@ impl Nat {
             _ => return None,
         };
         let (port, remote) = (ip::port(packet, to), (ip::source(packet), remote_port));
-        let entry =
-            self.entries.iter_mut().find(|e| e.protocol == protocol && e.port == port && e.remote == remote)?;
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|e| e.protocol == protocol && e.port == port && e.remote == remote)?;
         entry.used = now;
         let inside = entry.inside;
         self.note_end(protocol, port, remote, packet, header);
@@ -150,8 +165,14 @@ impl Nat {
             ICMP => (l4 + 4, 0),
             _ => return None,
         };
-        let (port, remote) = (ip::port(packet, from), (ip::destination(&packet[quote..]), remote_port));
-        let entry = self.entries.iter().find(|e| e.protocol == protocol && e.port == port && e.remote == remote)?;
+        let (port, remote) = (
+            ip::port(packet, from),
+            (ip::destination(&packet[quote..]), remote_port),
+        );
+        let entry = self
+            .entries
+            .iter()
+            .find(|e| e.protocol == protocol && e.port == port && e.remote == remote)?;
         let inside = entry.inside;
         packet[from..from + 2].copy_from_slice(&inside.1.to_be_bytes());
         packet[quote + 12..quote + 16].copy_from_slice(&inside.0);

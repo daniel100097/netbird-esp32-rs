@@ -67,7 +67,10 @@ impl<'a> Iterator for Fields<'a> {
 
 /// The last value of a field, as protocol buffers define it for single fields.
 pub fn find(message: &[u8], field: u32) -> Option<Value<'_>> {
-    Fields(message).filter(|&(f, _)| f == field).last().map(|(_, v)| v)
+    Fields(message)
+        .filter(|&(f, _)| f == field)
+        .last()
+        .map(|(_, v)| v)
 }
 
 fn put_varint(out: &mut Vec<u8>, mut value: u64) {

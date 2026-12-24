@@ -5,6 +5,7 @@
 //! - `!save`            stores the settings and restarts
 //! - `!forget`          deletes the identity, the device then registers as a new peer
 //! - `!status`          shows what is going on
+//! - `!crash [hang]`    tests that the device comes back by itself
 #![no_std]
 #![no_main]
 
@@ -93,11 +94,20 @@ async fn main(spawner: Spawner) -> ! {
     let usb = UsbSerialJtag::new(p.USB_DEVICE, p.GPIO13, p.GPIO12, Default::default()).unwrap();
     let mut flash = Flash::new(p.FLASH, Default::default()).unwrap();
     let mut settings = Settings::load(&mut flash);
-    println!("exit-node-fw {}, started by {:?}", env!("CARGO_PKG_VERSION"), esp_hal::system::reset_reason());
+    println!(
+        "exit-node-fw {}, started by {:?}",
+        env!("CARGO_PKG_VERSION"),
+        esp_hal::system::reset_reason()
+    );
 
     if let Some(missing) = NEEDED.iter().find(|key| settings.get(key).is_none()) {
         println!("setting {missing} is missing, waiting for !set and !save");
-        let mut console = Console { usb, flash, settings, line: String::new() };
+        let mut console = Console {
+            usb,
+            flash,
+            settings,
+            line: String::new(),
+        };
         loop {
             console.poll(None);
             Timer::after_millis(20).await;
@@ -109,11 +119,18 @@ async fn main(spawner: Spawner) -> ! {
     let station = StationConfig::default()
         .with_ssid(settings.get("wifi_ssid").unwrap().try_into().expect("wifi_ssid"))
         .with_authentication(AuthenticationMethodConfig::Wpa2Personal(
-            settings.get("wifi_password").unwrap().try_into().expect("wifi_password"),
+            settings
+                .get("wifi_password")
+                .unwrap()
+                .try_into()
+                .expect("wifi_password"),
         ));
     wifi.set_config(&WifiConfig::Station(station)).unwrap();
     let interface = Interface::station();
-    let private_key = settings.get("private_key").and_then(base64::decode).and_then(|k| k.try_into().ok());
+    let private_key = settings
+        .get("private_key")
+        .and_then(base64::decode)
+        .and_then(|k| k.try_into().ok());
     let private_key: [u8; 32] = private_key.unwrap_or_else(|| {
         let mut key = [0; 32];
         random(&mut key);
@@ -141,7 +158,15 @@ async fn main(spawner: Spawner) -> ! {
     let shared: &'static Shared = SHARED.init(Shared::new(Node::new(config, random)));
     let link: &'static Link = LINK.init(Link::default());
     println!("public key {}", shared.node.borrow().public_key());
-    let console = CONSOLE.init(Console { usb, flash, settings, line: String::new() }.into());
+    let console = CONSOLE.init(
+        Console {
+            usb,
+            flash,
+            settings,
+            line: String::new(),
+        }
+        .into(),
+    );
 
     // Some networks have a second DHCP server that refuses what the first one has granted.
     let mut dhcp = embassy_net::DhcpConfig::default();
@@ -150,7 +175,11 @@ async fn main(spawner: Spawner) -> ! {
     let mut seed = [0; 8];
     random(&mut seed);
     let (stack, runner) = embassy_net::new(
-        Router { wifi: interface, shared, link },
+        Router {
+            wifi: interface,
+            shared,
+            link,
+        },
         embassy_net::Config::dhcpv4(dhcp),
         RESOURCES.init(StackResources::new()),
         u64::from_le_bytes(seed),
@@ -214,7 +243,10 @@ async fn main(spawner: Spawner) -> ! {
             set_clock(stack, shared).await;
         }
     };
-    let connections = join(connect(stack, shared, Kind::Management), connect(stack, shared, Kind::Relay));
+    let connections = join(
+        connect(stack, shared, Kind::Management),
+        connect(stack, shared, Kind::Relay),
+    );
     join5(connections, wan, tick, lan, clock).await;
     unreachable!()
 }
@@ -251,7 +283,11 @@ async fn stay_connected(mut wifi: WifiController<'static>) {
 /// Keeps one of the connections to the server open.
 async fn connect(stack: Stack<'static>, shared: &Shared, kind: Kind) {
     // The relay carries all the traffic. Its window decides about the speed.
-    let (rx, tx) = if kind == Kind::Relay { (24 * 1024, 16 * 1024) } else { (4096, 4096) };
+    let (rx, tx) = if kind == Kind::Relay {
+        (24 * 1024, 16 * 1024)
+    } else {
+        (4096, 4096)
+    };
     let (mut rx, mut tx) = (alloc::vec![0; rx], alloc::vec![0; tx]);
     let mut pause = 1;
     loop {
@@ -277,9 +313,20 @@ async fn connect(stack: Stack<'static>, shared: &Shared, kind: Kind) {
             None => "cannot find the address of the server".into(),
         };
         socket.abort();
-        println!("{} lost: {reason}", if kind == Kind::Relay { "relay" } else { "management" });
+        println!(
+            "{} lost: {reason}",
+            if kind == Kind::Relay {
+                "relay"
+            } else {
+                "management"
+            }
+        );
         // Do not hurry when it fails again and again.
-        pause = if now() - started > 60_000 { 1 } else { (pause * 2).min(60) };
+        pause = if now() - started > 60_000 {
+            1
+        } else {
+            (pause * 2).min(60)
+        };
     }
 }
 
@@ -298,12 +345,17 @@ async fn set_clock(stack: Stack<'static>, shared: &Shared) -> bool {
     const TIME_SERVER: &str = "pool.ntp.org";
     /// Seconds from 1900 to 1970.
     const EPOCH: u64 = 2_208_988_800;
-    let Ok(Ok(addresses)) =
-        with_timeout(Duration::from_secs(10), stack.dns_query(TIME_SERVER, DnsQueryType::A)).await
+    let Ok(Ok(addresses)) = with_timeout(
+        Duration::from_secs(10),
+        stack.dns_query(TIME_SERVER, DnsQueryType::A),
+    )
+    .await
     else {
         return false;
     };
-    let Some(&address) = addresses.first() else { return false };
+    let Some(&address) = addresses.first() else {
+        return false;
+    };
     let (mut rx_meta, mut tx_meta) = ([PacketMetadata::EMPTY; 2], [PacketMetadata::EMPTY; 2]);
     let (mut rx, mut tx) = ([0; 128], [0; 128]);
     let mut socket = UdpSocket::new(stack, &mut rx_meta, &mut rx, &mut tx_meta, &mut tx);
@@ -320,7 +372,9 @@ async fn set_clock(stack: Stack<'static>, shared: &Shared) -> bool {
         return false;
     }
     let part = |at: usize| u64::from(u32::from_be_bytes(answer[at..at + 4].try_into().unwrap()));
-    let Some(seconds) = part(40).checked_sub(EPOCH) else { return false };
+    let Some(seconds) = part(40).checked_sub(EPOCH) else {
+        return false;
+    };
     let unix_ms = seconds * 1000 + (part(44) * 1000 >> 32);
     set_time(seconds as u32);
     shared.with(|node| node.set_clock(now(), unix_ms));
@@ -345,7 +399,9 @@ async fn serve_console(console: &'static RefCell<Console>, shared: &'static Shar
 
 fn show_status(shared: &Shared) {
     let s = shared.node.borrow().status(now());
-    let address = s.address.map_or(String::from("-"), |a| core::net::Ipv4Addr::from(a.ip).to_string());
+    let address = s
+        .address
+        .map_or(String::from("-"), |a| core::net::Ipv4Addr::from(a.ip).to_string());
     let exit = s.routes.iter().any(|r| r.bits == 0);
     println!(
         "status: server {}, relay {}, address {address}, peers {}/{}, exit node {}, connections {}, \
@@ -399,6 +455,10 @@ impl Console {
                 self.settings.set("private_key", "");
                 self.save();
             }
+            (Some("!crash"), Some("hang"), _) => loop {
+                core::hint::spin_loop();
+            },
+            (Some("!crash"), ..) => panic!("as you wish"),
             (Some("!status"), ..) => match shared {
                 Some(shared) => show_status(shared),
                 None => println!("status: waiting for settings"),

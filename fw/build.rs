@@ -82,5 +82,8 @@ fn testnet() {
     println!("cargo:rerun-if-changed={state}/setup-key");
     println!("cargo:rustc-env=TESTNET_KEY={}", key.trim());
     println!("cargo:rustc-env=TESTNET_CA={state}/ca.der");
-    println!("cargo:rustc-env=TESTNET_ADDRESS={}", std::env::var("TESTNET").expect("TESTNET=ADDRESS:PORT"));
+    println!(
+        "cargo:rustc-env=TESTNET_ADDRESS={}",
+        std::env::var("TESTNET").expect("TESTNET=ADDRESS:PORT")
+    );
 }

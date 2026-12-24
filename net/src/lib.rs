@@ -41,7 +41,12 @@ pub fn now() -> u64 {
 
 impl Shared {
     pub fn new(node: Node) -> Self {
-        Self { node: node.into(), management: Signal::new(), relay: Signal::new(), wan: Signal::new() }
+        Self {
+            node: node.into(),
+            management: Signal::new(),
+            relay: Signal::new(),
+            wan: Signal::new(),
+        }
     }
 
     /// Does something with the node and sends what comes out of it.
@@ -89,14 +94,23 @@ impl Shared {
         // Flushing the socket would wait until the server has acknowledged everything.
         tls.set_flush_policy(FlushPolicy::Relaxed);
         let host = String::from(self.node.borrow().host());
-        let protocols: &[&[u8]] = if kind == Kind::Management { &[b"h2"] } else { &[b"http/1.1"] };
-        let config = TlsConfig::new().with_server_name(&host).with_alpn(protocols).enable_rsa_signatures();
+        let protocols: &[&[u8]] = if kind == Kind::Management {
+            &[b"h2"]
+        } else {
+            &[b"http/1.1"]
+        };
+        let config = TlsConfig::new()
+            .with_server_name(&host)
+            .with_alpn(protocols)
+            .enable_rsa_signatures();
         {
             // On the heap, and gone after the handshake: it holds the whole certificate chain.
             let mut provider = Box::new(Provider::new(roots, rng));
             let open = Box::pin(tls.open(TlsContext::new(&config, &mut *provider)));
             let opened = with_timeout(Duration::from_secs(30), open).await;
-            opened.map_err(|_| "TLS: timeout")?.map_err(|e| format!("TLS: {e:?}"))?;
+            opened
+                .map_err(|_| "TLS: timeout")?
+                .map_err(|e| format!("TLS: {e:?}"))?;
         }
         log::info!("TLS handshake took {} ms", now() - started);
         self.with(|node| match kind {
@@ -117,7 +131,11 @@ impl Shared {
             }
         };
         let send = async {
-            let signal = if kind == Kind::Management { &self.management } else { &self.relay };
+            let signal = if kind == Kind::Management {
+                &self.management
+            } else {
+                &self.relay
+            };
             // Small enough for the record of a packet, large enough for several small ones.
             let mut buffer = vec![0; WRITE_BUFFER - 256];
             loop {
@@ -164,17 +182,32 @@ impl<R: Read, W> ErrorType for Halves<'_, R, W> {
 #[allow(clippy::await_holding_refcell_ref)]
 impl<R: Read, W> Read for Halves<'_, R, W> {
     async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
-        self.0.0.borrow_mut().read(buf).await.map_err(|e| embedded_io_async::Error::kind(&e))
+        self.0
+            .0
+            .borrow_mut()
+            .read(buf)
+            .await
+            .map_err(|e| embedded_io_async::Error::kind(&e))
     }
 }
 
 #[allow(clippy::await_holding_refcell_ref)]
 impl<R: Read, W: Write> Write for Halves<'_, R, W> {
     async fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
-        self.0.1.borrow_mut().write(buf).await.map_err(|e| embedded_io_async::Error::kind(&e))
+        self.0
+            .1
+            .borrow_mut()
+            .write(buf)
+            .await
+            .map_err(|e| embedded_io_async::Error::kind(&e))
     }
 
     async fn flush(&mut self) -> Result<(), Self::Error> {
-        self.0.1.borrow_mut().flush().await.map_err(|e| embedded_io_async::Error::kind(&e))
+        self.0
+            .1
+            .borrow_mut()
+            .flush()
+            .await
+            .map_err(|e| embedded_io_async::Error::kind(&e))
     }
 }

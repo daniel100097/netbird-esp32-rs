@@ -32,7 +32,10 @@ pub struct Keys {
 impl Keys {
     pub fn new(private: Key) -> Self {
         let private = StaticSecret::from(private);
-        Self { public: PublicKey::from(&private), private }
+        Self {
+            public: PublicKey::from(&private),
+            private,
+        }
     }
 }
 
@@ -53,7 +56,7 @@ fn kdf<const N: usize>(key: &Key, input: &[u8]) -> [Key; N] {
     let secret = hmac(key, &[input]);
     let mut out = [[0; 32]; N];
     for i in 0..N {
-        let previous = if i == 0 { &[][..] } else { &out[i - 1].clone()[..] };
+        let previous = if i == 0 { &[][..] } else { &{ out[i - 1] }[..] };
         out[i] = hmac(&secret, &[previous, &[i as u8 + 1]]);
     }
     out
@@ -77,7 +80,10 @@ impl Noise {
     fn new(responder: &PublicKey) -> Self {
         let chain = hash(&[b"Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s"]);
         let id = hash(&[&chain, b"WireGuard v1 zx2c4 Jason@zx2c4.com"]);
-        Self { chain, hash: hash(&[&id, responder.as_bytes()]) }
+        Self {
+            chain,
+            hash: hash(&[&id, responder.as_bytes()]),
+        }
     }
 
     fn mix_hash(&mut self, data: &[u8]) {
@@ -97,7 +103,9 @@ impl Noise {
 
     fn seal(&mut self, key: &Key, plain: &[u8]) -> Vec<u8> {
         let mut data = plain.to_vec();
-        let tag = cipher(key).encrypt_in_place_detached(&[0; 12].into(), &self.hash, &mut data).unwrap();
+        let tag = cipher(key)
+            .encrypt_in_place_detached(&[0; 12].into(), &self.hash, &mut data)
+            .unwrap();
         data.extend_from_slice(&tag);
         self.mix_hash(&data);
         data
@@ -156,7 +164,11 @@ struct Session {
 impl Session {
     fn new(chain: &Key, local: u32, remote: u32, initiator: bool, now: u64) -> Self {
         let [first, second] = kdf(chain, &[]);
-        let (send, receive) = if initiator { (first, second) } else { (second, first) };
+        let (send, receive) = if initiator {
+            (first, second)
+        } else {
+            (second, first)
+        };
         Self {
             local,
             remote,
@@ -200,7 +212,9 @@ impl Session {
         message.extend(self.counter.to_le_bytes());
         message.extend_from_slice(packet);
         message.resize(16 + padded, 0);
-        let tag = self.send.encrypt_in_place_detached(&nonce(self.counter).into(), &[], &mut message[16..]);
+        let tag = self
+            .send
+            .encrypt_in_place_detached(&nonce(self.counter).into(), &[], &mut message[16..]);
         message.extend_from_slice(&tag.unwrap());
         self.counter += 1;
         self.last_sent = now;
@@ -259,7 +273,11 @@ impl Tunnel {
 
     /// Starts a handshake unless one is running. `unix_ms` is the wall clock.
     pub fn connect(&mut self, keys: &Keys, now: u64, unix_ms: u64, out: &mut Vec<Vec<u8>>) {
-        if self.handshake.as_ref().is_some_and(|h| now - h.last_try < RETRY_MS) {
+        if self
+            .handshake
+            .as_ref()
+            .is_some_and(|h| now - h.last_try < RETRY_MS)
+        {
             return;
         }
         let first_try = self.handshake.as_ref().map_or(now, |h| h.first_try);
@@ -287,7 +305,13 @@ impl Tunnel {
         message.extend(sealed_timestamp);
         finish(&mut message, &self.peer);
         out.push(message);
-        self.handshake = Some(Handshake { index, ephemeral, noise, first_try, last_try: now });
+        self.handshake = Some(Handshake {
+            index,
+            ephemeral,
+            noise,
+            first_try,
+            last_try: now,
+        });
     }
 
     /// Encrypts a packet, or starts a handshake and keeps the packet for later.
@@ -310,7 +334,13 @@ impl Tunnel {
     }
 
     /// Handles a message from the peer. Returns the packet of a data message.
-    pub fn receive(&mut self, keys: &Keys, now: u64, message: &[u8], out: &mut Vec<Vec<u8>>) -> Option<Vec<u8>> {
+    pub fn receive(
+        &mut self,
+        keys: &Keys,
+        now: u64,
+        message: &[u8],
+        out: &mut Vec<Vec<u8>>,
+    ) -> Option<Vec<u8>> {
         match (*message.first()?, message.len()) {
             (INITIATION, 148) => self.respond(keys, now, message, out).and(None),
             (RESPONSE, 92) => self.complete(keys, now, message, out).and(None),
@@ -341,7 +371,10 @@ impl Tunnel {
 
         let ephemeral = StaticSecret::from(self.random::<32>());
         let public = PublicKey::from(&ephemeral);
-        let secrets = [ephemeral.diffie_hellman(&their_ephemeral), ephemeral.diffie_hellman(&self.peer)];
+        let secrets = [
+            ephemeral.diffie_hellman(&their_ephemeral),
+            ephemeral.diffie_hellman(&self.peer),
+        ];
         let key = noise.response(&public, [secrets[0].as_bytes(), secrets[1].as_bytes()], &self.psk);
         let empty = noise.seal(&key, &[]);
         let index = u32::from_le_bytes(self.random());
@@ -368,8 +401,15 @@ impl Tunnel {
         }
         let ephemeral = PublicKey::from(<Key>::try_from(&message[12..44]).unwrap());
         let mut noise = handshake.noise.clone();
-        let secrets = [handshake.ephemeral.diffie_hellman(&ephemeral), keys.private.diffie_hellman(&ephemeral)];
-        let key = noise.response(&ephemeral, [secrets[0].as_bytes(), secrets[1].as_bytes()], &self.psk);
+        let secrets = [
+            handshake.ephemeral.diffie_hellman(&ephemeral),
+            keys.private.diffie_hellman(&ephemeral),
+        ];
+        let key = noise.response(
+            &ephemeral,
+            [secrets[0].as_bytes(), secrets[1].as_bytes()],
+            &self.psk,
+        );
         noise.open(&key, &message[44..60])?;
         let remote = u32::from_le_bytes(message[4..8].try_into().unwrap());
         let session = Session::new(&noise.chain, handshake.index, remote, true, now);
@@ -393,7 +433,10 @@ impl Tunnel {
         let index = u32::from_le_bytes(message[4..8].try_into().unwrap());
         let counter = u64::from_le_bytes(message[8..16].try_into().unwrap());
         let sessions = [&mut self.current, &mut self.previous, &mut self.next];
-        let session = sessions.into_iter().flatten().find(|s| s.local == index && s.alive(now))?;
+        let session = sessions
+            .into_iter()
+            .flatten()
+            .find(|s| s.local == index && s.alive(now))?;
         let (data, tag) = message[16..].split_at(message.len() - OVERHEAD);
         let mut packet = data.to_vec();
         session
@@ -411,7 +454,11 @@ impl Tunnel {
             self.activate(session, now, out);
         }
         // Cut the padding off.
-        let word = |at: usize| packet.get(at..at + 2).map(|b| usize::from(u16::from_be_bytes([b[0], b[1]])));
+        let word = |at: usize| {
+            packet
+                .get(at..at + 2)
+                .map(|b| usize::from(u16::from_be_bytes([b[0], b[1]])))
+        };
         let len = match packet.first()? >> 4 {
             4 => word(2).filter(|&len| len >= 20)?,
             6 => 40 + word(4)?,
@@ -429,7 +476,9 @@ impl Tunnel {
             session.take_if(|s| !s.alive(now));
         }
         if let Some(session) = &mut self.current
-            && session.unanswered.is_some_and(|since| now - since >= KEEPALIVE_MS)
+            && session
+                .unanswered
+                .is_some_and(|since| now - since >= KEEPALIVE_MS)
         {
             out.push(session.seal(now, &[]));
         }

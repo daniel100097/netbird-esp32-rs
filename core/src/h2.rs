@@ -28,10 +28,21 @@ const PRIORITY: u8 = 0x20;
 
 #[derive(Debug, PartialEq)]
 pub enum Event {
-    Header { stream: u32, name: String, value: String },
-    Message { stream: u32, data: Vec<u8> },
+    Header {
+        stream: u32,
+        name: String,
+        value: String,
+    },
+    Message {
+        stream: u32,
+        data: Vec<u8>,
+    },
     /// gRPC status, if the server sent one.
-    End { stream: u32, status: Option<u32>, message: String },
+    End {
+        stream: u32,
+        status: Option<u32>,
+        message: String,
+    },
 }
 
 struct Stream {
@@ -90,7 +101,8 @@ impl Connection {
     }
 
     fn frame(&mut self, kind: u8, flags: u8, stream: u32, payload: &[u8]) {
-        self.out.extend_from_slice(&(payload.len() as u32).to_be_bytes()[1..]);
+        self.out
+            .extend_from_slice(&(payload.len() as u32).to_be_bytes()[1..]);
         self.out.extend([kind, flags]);
         self.out.extend(stream.to_be_bytes());
         self.out.extend_from_slice(payload);
@@ -165,7 +177,9 @@ impl Connection {
             if len > FRAME_MAX {
                 return Err(Broken("frame too large"));
             }
-            let Some((payload, next)) = body.split_at_checked(len) else { break };
+            let Some((payload, next)) = body.split_at_checked(len) else {
+                break;
+            };
             let stream = u32::from_be_bytes([header[5], header[6], header[7], header[8]]) & 0x7FFF_FFFF;
             self.process(header[3], header[4], stream, payload, events)?;
             rest = next;
@@ -282,11 +296,17 @@ impl Connection {
             return Ok(());
         }
         for (name, value) in decode_headers(&block).ok_or(Broken("bad header block"))? {
-            let Some(stream) = self.streams.iter_mut().find(|s| s.id == id) else { break };
+            let Some(stream) = self.streams.iter_mut().find(|s| s.id == id) else {
+                break;
+            };
             match name.as_str() {
                 "grpc-status" => stream.status = value.parse().ok(),
                 "grpc-message" => stream.message = value,
-                _ => events.push(Event::Header { stream: id, name, value }),
+                _ => events.push(Event::Header {
+                    stream: id,
+                    name,
+                    value,
+                }),
             }
         }
         if flags & END_STREAM != 0 {
@@ -298,7 +318,11 @@ impl Connection {
     fn end(&mut self, id: u32, events: &mut Vec<Event>) {
         if let Some(i) = self.streams.iter().position(|s| s.id == id) {
             let stream = self.streams.swap_remove(i);
-            events.push(Event::End { stream: id, status: stream.status, message: stream.message });
+            events.push(Event::End {
+                stream: id,
+                status: stream.status,
+                message: stream.message,
+            });
         }
     }
 }
@@ -308,7 +332,8 @@ fn unpad(flags: u8, payload: &[u8]) -> Result<&[u8], Broken> {
         return Ok(payload);
     }
     let (&pad, rest) = payload.split_first().ok_or(Broken("bad padding"))?;
-    rest.get(..rest.len().wrapping_sub(pad.into())).ok_or(Broken("bad padding"))
+    rest.get(..rest.len().wrapping_sub(pad.into()))
+        .ok_or(Broken("bad padding"))
 }
 
 /// A string without Huffman code.
@@ -359,7 +384,11 @@ fn decode_headers(mut block: &[u8]) -> Option<Vec<(String, String)>> {
             }
             0x20..0x40 => {}
             _ => {
-                let name = if index == 0 { take_string(&mut block)? } else { name.into() };
+                let name = if index == 0 {
+                    take_string(&mut block)?
+                } else {
+                    name.into()
+                };
                 headers.push((name, take_string(&mut block)?));
             }
         }
@@ -391,7 +420,11 @@ fn take_string(block: &mut &[u8]) -> Option<String> {
     let len = take_number(block, 7)?;
     let (data, rest) = block.split_at_checked(len)?;
     *block = rest;
-    let bytes = if huffman { decode_huffman(data)? } else { data.to_vec() };
+    let bytes = if huffman {
+        decode_huffman(data)?
+    } else {
+        data.to_vec()
+    };
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
@@ -423,13 +456,22 @@ mod tests {
     use super::*;
 
     fn hex(s: &str) -> Vec<u8> {
-        s.as_bytes().chunks(2).map(|c| u8::from_str_radix(core::str::from_utf8(c).unwrap(), 16).unwrap()).collect()
+        s.as_bytes()
+            .chunks(2)
+            .map(|c| u8::from_str_radix(core::str::from_utf8(c).unwrap(), 16).unwrap())
+            .collect()
     }
 
     #[test]
     fn huffman_vectors_from_the_rfc() {
-        assert_eq!(decode_huffman(&hex("f1e3c2e5f23a6ba0ab90f4ff")).unwrap(), b"www.example.com");
-        assert_eq!(decode_huffman(&hex("d07abe941054d444a8200595040b8166e082a62d1bff")).unwrap(), b"Mon, 21 Oct 2013 20:13:21 GMT");
+        assert_eq!(
+            decode_huffman(&hex("f1e3c2e5f23a6ba0ab90f4ff")).unwrap(),
+            b"www.example.com"
+        );
+        assert_eq!(
+            decode_huffman(&hex("d07abe941054d444a8200595040b8166e082a62d1bff")).unwrap(),
+            b"Mon, 21 Oct 2013 20:13:21 GMT"
+        );
         assert!(decode_huffman(&[0xFF; 4]).is_none());
     }
 
@@ -464,9 +506,20 @@ mod tests {
         assert_eq!(
             events,
             [
-                Event::Header { stream: id, name: ":status".into(), value: "200".into() },
-                Event::Message { stream: id, data: b"pong".to_vec() },
-                Event::End { stream: id, status: Some(7), message: String::new() },
+                Event::Header {
+                    stream: id,
+                    name: ":status".into(),
+                    value: "200".into()
+                },
+                Event::Message {
+                    stream: id,
+                    data: b"pong".to_vec()
+                },
+                Event::End {
+                    stream: id,
+                    status: Some(7),
+                    message: String::new()
+                },
             ]
         );
     }

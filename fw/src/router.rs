@@ -58,11 +58,17 @@ pub struct Router {
 impl Router {
     /// Sends packets of peers to the internet.
     fn send_waiting(&mut self, cx: &mut Context) {
-        let Some(gateway) = self.link.gateway_mac.get() else { return };
+        let Some(gateway) = self.link.gateway_mac.get() else {
+            return;
+        };
         let mac = self.wifi.mac_address();
         while !self.shared.node.borrow().wan_out.is_empty() {
-            let Some(token) = Driver::transmit(&mut self.wifi, cx) else { return };
-            let Some(packet) = self.shared.node.borrow_mut().wan_out.pop_front() else { return };
+            let Some(token) = Driver::transmit(&mut self.wifi, cx) else {
+                return;
+            };
+            let Some(packet) = self.shared.node.borrow_mut().wan_out.pop_front() else {
+                return;
+            };
             token.consume(HEADER + packet.len(), |frame| {
                 frame[..6].copy_from_slice(&gateway);
                 frame[6..12].copy_from_slice(&mac);

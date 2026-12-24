@@ -74,7 +74,14 @@ pub struct Provider<'a> {
 impl<'a> Provider<'a> {
     pub fn new(roots: &'a Roots, rng: Rng) -> Self {
         let inner = Inner::new(Certificate::X509(roots[0]));
-        Self { verifier: Verifier { roots, host: String::new(), inner }, rng }
+        Self {
+            verifier: Verifier {
+                roots,
+                host: String::new(),
+                inner,
+            },
+            rng,
+        }
     }
 }
 
@@ -123,7 +130,9 @@ impl TlsVerifier<Aes128GcmSha256> for Verifier<'_> {
 fn trusted_root(chain: &CertificateRef, roots: &Roots) -> Option<&'static [u8]> {
     let mut issuer: Option<&[u8]> = None;
     for (i, entry) in chain.entries.iter().enumerate() {
-        let CertificateEntryRef::X509(der) = entry else { return None };
+        let CertificateEntryRef::X509(der) = entry else {
+            return None;
+        };
         let names = Names::parse(der)?;
         if issuer.is_some_and(|issuer| issuer != names.subject) || i > 0 && !names.is_authority {
             return None;
@@ -131,7 +140,10 @@ fn trusted_root(chain: &CertificateRef, roots: &Roots) -> Option<&'static [u8]> 
         issuer = Some(names.issuer);
     }
     let issuer = issuer?;
-    roots.iter().copied().find(|root| Names::parse(root).is_some_and(|names| names.subject == issuer))
+    roots
+        .iter()
+        .copied()
+        .find(|root| Names::parse(root).is_some_and(|names| names.subject == issuer))
 }
 
 /// What decides about the place of a certificate in the chain.
@@ -153,7 +165,9 @@ fn element(data: &[u8]) -> Option<(u8, &[u8], &[u8])> {
     let (&[tag, first], mut rest) = data.split_first_chunk::<2>()?;
     let mut len = usize::from(first);
     if first >= 0x80 {
-        let (bytes, after) = rest.split_at_checked(usize::from(first & 0x7F)).filter(|b| b.0.len() <= 3)?;
+        let (bytes, after) = rest
+            .split_at_checked(usize::from(first & 0x7F))
+            .filter(|b| b.0.len() <= 3)?;
         len = bytes.iter().fold(0, |n, &b| n << 8 | usize::from(b));
         rest = after;
     }
@@ -186,7 +200,11 @@ impl<'a> Names<'a> {
             }
             fields = rest;
         }
-        Some(Self { issuer, subject, is_authority })
+        Some(Self {
+            issuer,
+            subject,
+            is_authority,
+        })
     }
 }
 

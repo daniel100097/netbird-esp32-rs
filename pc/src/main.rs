@@ -21,7 +21,10 @@ fn random(out: &mut [u8]) {
 }
 
 fn unix_ms() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as u64
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -39,14 +42,24 @@ async fn main() {
     };
     let state = Path::new(state);
     let key_file = state.join("private-key");
-    let private_key = fs::read(&key_file).ok().and_then(|k| k.try_into().ok()).unwrap_or_else(|| {
-        let mut key = [0; 32];
-        random(&mut key);
-        fs::write(&key_file, key).expect("private-key");
-        key
-    });
-    let setup_key = fs::read_to_string(state.join("setup-key")).ok().map(|k| k.trim().to_string());
-    let config = Config { host: host.clone(), setup_key, name: "exit-node-pc".into(), private_key };
+    let private_key = fs::read(&key_file)
+        .ok()
+        .and_then(|k| k.try_into().ok())
+        .unwrap_or_else(|| {
+            let mut key = [0; 32];
+            random(&mut key);
+            fs::write(&key_file, key).expect("private-key");
+            key
+        });
+    let setup_key = fs::read_to_string(state.join("setup-key"))
+        .ok()
+        .map(|k| k.trim().to_string());
+    let config = Config {
+        host: host.clone(),
+        setup_key,
+        name: "exit-node-pc".into(),
+        private_key,
+    };
     let shared = Shared::new(Node::new(config, random));
     shared.with(|node| {
         node.set_clock(now(), unix_ms());
@@ -60,7 +73,9 @@ async fn main() {
                 let reason = match TcpStream::connect((host.as_str(), 443)).await {
                     Ok(socket) => {
                         let (r, w) = socket.into_split();
-                        shared.connection(kind, FromTokio::new(r), FromTokio::new(w), roots, Rng(random)).await
+                        shared
+                            .connection(kind, FromTokio::new(r), FromTokio::new(w), roots, Rng(random))
+                            .await
                     }
                     Err(e) => e.to_string(),
                 };
@@ -69,7 +84,12 @@ async fn main() {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
     };
-    let tun = tokio_tun::Tun::builder().name("wan%d").up().build().expect("TUN interface").remove(0);
+    let tun = tokio_tun::Tun::builder()
+        .name("wan%d")
+        .up()
+        .build()
+        .expect("TUN interface")
+        .remove(0);
     let packets = async {
         let mut buf = [0; 2000];
         loop {

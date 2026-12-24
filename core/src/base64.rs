@@ -33,7 +33,13 @@ pub fn decode(text: &str) -> Option<Vec<u8>> {
 
 #[test]
 fn round_trip() {
-    for (data, text) in [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("foob", "Zm9vYg==")] {
+    for (data, text) in [
+        ("", ""),
+        ("f", "Zg=="),
+        ("fo", "Zm8="),
+        ("foo", "Zm9v"),
+        ("foob", "Zm9vYg=="),
+    ] {
         assert_eq!(encode(data.as_bytes()), text);
         assert_eq!(decode(text).unwrap(), data.as_bytes());
     }

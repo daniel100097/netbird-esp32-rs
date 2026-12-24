@@ -204,7 +204,9 @@ impl Node {
     fn seal(&self, secret: &SalsaBox, plain: &[u8]) -> Vec<u8> {
         let nonce: [u8; 24] = self.random();
         let mut data = plain.to_vec();
-        let tag = secret.encrypt_in_place_detached(&nonce.into(), &[], &mut data).unwrap();
+        let tag = secret
+            .encrypt_in_place_detached(&nonce.into(), &[], &mut data)
+            .unwrap();
         [&nonce[..], &tag, &data].concat()
     }
 
@@ -213,7 +215,11 @@ impl Node {
     pub fn mgmt_connected(&mut self) {
         let mut http = h2::Connection::new(&self.config.host);
         let key_call = http.call(&format!("{MANAGEMENT}GetServerKey"), None, &[]);
-        self.management = Management { http: Some(http), key_call, ..Management::default() };
+        self.management = Management {
+            http: Some(http),
+            key_call,
+            ..Management::default()
+        };
     }
 
     pub fn mgmt_lost(&mut self) {
@@ -223,17 +229,27 @@ impl Node {
 
     /// Bytes to send to the management server.
     pub fn mgmt_out(&mut self) -> Vec<u8> {
-        self.management.http.as_mut().map(|h| core::mem::take(&mut h.out)).unwrap_or_default()
+        self.management
+            .http
+            .as_mut()
+            .map(|h| core::mem::take(&mut h.out))
+            .unwrap_or_default()
     }
 
     pub fn mgmt_receive(&mut self, now: u64, data: &[u8]) -> Result<(), Lost> {
-        let Some(http) = &mut self.management.http else { return Ok(()) };
+        let Some(http) = &mut self.management.http else {
+            return Ok(());
+        };
         let mut events = Vec::new();
         http.receive(data, &mut events)?;
         for event in events {
             match event {
                 h2::Event::Message { stream, data } => self.mgmt_message(now, stream, data)?,
-                h2::Event::End { stream, status, message } => self.call_ended(now, stream, status, &message)?,
+                h2::Event::End {
+                    stream,
+                    status,
+                    message,
+                } => self.call_ended(now, stream, status, &message)?,
                 h2::Event::Header { stream, name, value } => {
                     if name == "x-wiretrustee-peer-registered" && stream == self.management.signal_call {
                         info!("signal connected");
@@ -249,7 +265,9 @@ impl Node {
     fn mgmt_message(&mut self, now: u64, stream: u32, data: Vec<u8>) -> Result<(), Lost> {
         let m = &mut self.management;
         if stream == m.key_call {
-            let key = find(&data, 1).and_then(|v| parse_key(v.str())).ok_or(Lost("no server key".into()))?;
+            let key = find(&data, 1)
+                .and_then(|v| parse_key(v.str()))
+                .ok_or(Lost("no server key".into()))?;
             m.server = Some(SalsaBox::new(&key.into(), &self.config.private_key.into()));
             self.login(false);
         } else if stream == m.login_call || stream == m.sync_call {
@@ -310,7 +328,9 @@ impl Node {
 
     /// Calls a method of the management server with an encrypted message.
     fn mgmt_call(&mut self, method: &str, message: &[u8]) -> u32 {
-        let Some(server) = &self.management.server else { return 0 };
+        let Some(server) = &self.management.server else {
+            return 0;
+        };
         let mut envelope = Vec::new();
         put_bytes(&mut envelope, 1, self.name.as_bytes());
         put_bytes(&mut envelope, 2, &self.seal(server, message));
@@ -349,9 +369,13 @@ impl Node {
             self.relay.payload = field(2).to_string();
             self.relay.signature = base64::decode(field(3)).unwrap_or_default();
         }
-        let Some(map) = find(message, 5).map(|m| m.bytes()) else { return };
+        let Some(map) = find(message, 5).map(|m| m.bytes()) else {
+            return;
+        };
 
-        let address = find(map, 2).and_then(|config| find(config.bytes(), 1)).map(|a| a.str());
+        let address = find(map, 2)
+            .and_then(|config| find(config.bytes(), 1))
+            .map(|a| a.str());
         self.status.address = address.and_then(Prefix::parse).or(self.status.address);
 
         let mut keep = Vec::new();
@@ -384,7 +408,10 @@ impl Node {
     fn apply_peer(&mut self, config: &[u8]) -> Option<Key> {
         let name = find(config, 1)?.str();
         let key = parse_key(name)?;
-        let allowed = Fields(config).filter(|f| f.0 == 2).filter_map(|(_, v)| Prefix::parse(v.str())).collect();
+        let allowed = Fields(config)
+            .filter(|f| f.0 == 2)
+            .filter_map(|(_, v)| Prefix::parse(v.str()))
+            .collect();
         if let Some(peer) = self.peers.iter_mut().find(|p| p.key == key) {
             peer.allowed = allowed;
         } else if self.peers.len() < MAX_PEERS {
@@ -409,7 +436,9 @@ impl Node {
 
     fn signal_message(&mut self, now: u64, data: &[u8]) {
         let field = |n| find(data, n).map(|v| v.bytes()).unwrap_or_default();
-        let Some(peer) = self.peers.iter_mut().find(|p| p.name.as_bytes() == field(2)) else { return };
+        let Some(peer) = self.peers.iter_mut().find(|p| p.name.as_bytes() == field(2)) else {
+            return;
+        };
         let Some(body) = open(&peer.secret, field(4)) else {
             warn!("unreadable message from {}", peer.name);
             return;
@@ -432,7 +461,9 @@ impl Node {
 
     /// Answers offers and makes our own, as soon as others can reach us through the relay.
     fn signal_peers(&mut self, now: u64) {
-        let (Some(instance), true) = (&self.relay.instance, self.management.signal_call != 0) else { return };
+        let (Some(instance), true) = (&self.relay.instance, self.management.signal_call != 0) else {
+            return;
+        };
         for i in 0..self.peers.len() {
             let peer = &mut self.peers[i];
             let answer = core::mem::take(&mut peer.wants_answer);
@@ -479,7 +510,9 @@ impl Node {
     }
 
     pub fn relay_receive(&mut self, now: u64, data: &[u8]) -> Result<(), Lost> {
-        let Some(socket) = &mut self.relay.socket else { return Ok(()) };
+        let Some(socket) = &mut self.relay.socket else {
+            return Ok(());
+        };
         let mut events = Vec::new();
         socket.receive(data, &mut events)?;
         self.relay.last_heard = now;
@@ -538,8 +571,12 @@ impl Node {
     }
 
     fn relay_data(&mut self, now: u64, data: &[u8]) {
-        let Some((id, message)) = data.split_first_chunk::<36>() else { return };
-        let Some(i) = self.peers.iter().position(|p| p.relay_id == *id) else { return };
+        let Some((id, message)) = data.split_first_chunk::<36>() else {
+            return;
+        };
+        let Some(i) = self.peers.iter().position(|p| p.relay_id == *id) else {
+            return;
+        };
         let mut out = Vec::new();
         let packet = self.peers[i].tunnel.receive(&self.keys, now, message, &mut out);
         self.relay_send(id, out);
@@ -557,13 +594,19 @@ impl Node {
             }
             return;
         }
-        let Some(header) = ip::header_len(&packet) else { return };
+        let Some(header) = ip::header_len(&packet) else {
+            return;
+        };
         let (source, destination) = (ip::source(&packet), ip::destination(&packet));
         let Some(own) = self.status.address else { return };
         let genuine = self.peers[i].allowed.iter().any(|a| a.contains(source));
         if genuine && destination == own.ip {
             // This node itself only answers pings.
-            if packet[9] == ICMP && packet.len() > header && packet[header] == 8 && ip::allowed(&self.peer_rules, &packet) {
+            if packet[9] == ICMP
+                && packet.len() > header
+                && packet[header] == 8
+                && ip::allowed(&self.peer_rules, &packet)
+            {
                 packet[12..16].copy_from_slice(&destination);
                 packet[16..20].copy_from_slice(&source);
                 packet[header] = 0;
@@ -591,14 +634,17 @@ impl Node {
     fn to_peer(&mut self, now: u64, i: usize, packet: &[u8]) {
         let mut out = Vec::new();
         let peer = &mut self.peers[i];
-        peer.tunnel.send(&self.keys, now, now + self.clock, packet, &mut out);
+        peer.tunnel
+            .send(&self.keys, now, now + self.clock, packet, &mut out);
         let id = peer.relay_id;
         self.relay_send(&id, out);
     }
 
     /// Whether a packet from the Wi-Fi can be an answer for a peer.
     pub fn is_for_nat(packet: &[u8]) -> bool {
-        let Some(header) = ip::header_len(packet) else { return false };
+        let Some(header) = ip::header_len(packet) else {
+            return false;
+        };
         match packet[9] {
             TCP | UDP => crate::nat::PORTS.contains(&ip::port(packet, header + 2)),
             ICMP => packet.get(header).is_some_and(|kind| matches!(kind, 0 | 3 | 11)),
@@ -613,7 +659,9 @@ impl Node {
         if self.wan != Some(ip::destination(packet)) || packet.len() > MTU {
             return false;
         }
-        let Some(inside) = self.nat.inbound(now, packet) else { return false };
+        let Some(inside) = self.nat.inbound(now, packet) else {
+            return false;
+        };
         let to = |p: &Peer| p.allowed.iter().any(|a| a.bits == 32 && a.contains(inside));
         if let Some(i) = self.peers.iter().position(to) {
             self.status.received += packet.len() as u64;
@@ -632,7 +680,10 @@ impl Node {
             let id = peer.relay_id;
             self.relay_send(&id, out);
         }
-        if self.management.sync_call != 0 && self.management.signal_call == 0 && now >= self.management.signal_retry {
+        if self.management.sync_call != 0
+            && self.management.signal_call == 0
+            && now >= self.management.signal_retry
+        {
             self.open_signal();
         }
         self.signal_peers(now);
@@ -653,7 +704,9 @@ fn open(secret: &SalsaBox, sealed: &[u8]) -> Option<Vec<u8>> {
     let (nonce, rest) = sealed.split_first_chunk::<24>()?;
     let (tag, data) = rest.split_first_chunk::<16>()?;
     let mut data = data.to_vec();
-    secret.decrypt_in_place_detached(nonce.into(), &[], &mut data, Tag::from_slice(tag)).ok()?;
+    secret
+        .decrypt_in_place_detached(nonce.into(), &[], &mut data, Tag::from_slice(tag))
+        .ok()?;
     Some(data)
 }
 
@@ -688,26 +741,46 @@ fn peer_rule(rule: &[u8]) -> Option<Rule> {
     if number(2) != 0 {
         return None; // outgoing
     }
-    let mut sources: Vec<Prefix> =
-        Fields(rule).filter(|f| f.0 == 9).filter_map(|(_, v)| Prefix::from_bytes(v.bytes())).collect();
+    let mut sources: Vec<Prefix> = Fields(rule)
+        .filter(|f| f.0 == 9)
+        .filter_map(|(_, v)| Prefix::from_bytes(v.bytes()))
+        .collect();
     if sources.is_empty() {
         let ip = Prefix::parse(find(rule, 1)?.str())?;
         sources.push(if ip.ip == [0; 4] { ANYWHERE } else { ip });
     }
     let (protocol, mut ports) = service(number(4), number(8), find(rule, 6).map(|v| v.bytes()))?;
-    if let Some(port) = find(rule, 5).map(|v| v.str()).filter(|p| !p.is_empty() && ports.is_none()) {
+    if let Some(port) = find(rule, 5)
+        .map(|v| v.str())
+        .filter(|p| !p.is_empty() && ports.is_none())
+    {
         ports = port.parse().ok().filter(|&p| p != 0).map(|p| (p, p));
     }
-    Some(Rule { sources, destination: ANYWHERE, accept: number(3) == 0, protocol, ports })
+    Some(Rule {
+        sources,
+        destination: ANYWHERE,
+        accept: number(3) == 0,
+        protocol,
+        ports,
+    })
 }
 
 /// A rule for traffic through this node.
 fn route_rule(rule: &[u8]) -> Option<Rule> {
     let number = |n| find(rule, n).map_or(0, |v| v.number());
-    let sources = Fields(rule).filter(|f| f.0 == 1).filter_map(|(_, v)| Prefix::parse(v.str())).collect();
+    let sources = Fields(rule)
+        .filter(|f| f.0 == 1)
+        .filter_map(|(_, v)| Prefix::parse(v.str()))
+        .collect();
     let destination = Prefix::parse(find(rule, 3)?.str())?;
     let (protocol, ports) = service(number(4), number(8), find(rule, 5).map(|v| v.bytes()))?;
-    Some(Rule { sources, destination, accept: number(2) == 0, protocol, ports })
+    Some(Rule {
+        sources,
+        destination,
+        accept: number(2) == 0,
+        protocol,
+        ports,
+    })
 }
 
 #[cfg(test)]
@@ -723,7 +796,12 @@ mod tests {
 
     /// A node with one peer, whose side of the tunnel is returned.
     fn node() -> (Node, Keys, Tunnel) {
-        let config = Config { host: "h".into(), setup_key: None, name: "n".into(), private_key: [1; 32] };
+        let config = Config {
+            host: "h".into(),
+            setup_key: None,
+            name: "n".into(),
+            private_key: [1; 32],
+        };
         let mut node = Node::new(config, rng);
         let laptop = Keys::new([2; 32]);
         let mut peer = Vec::new();
@@ -759,8 +837,11 @@ mod tests {
         let (wire, mut at, mut messages) = (core::mem::take(&mut node.relay_out), 0, Vec::new());
         while at < wire.len() {
             let short = usize::from(wire[at + 1] & 127);
-            let (len, start) =
-                if short == 126 { (ip::port(&wire, at + 2).into(), at + 4) } else { (short, at + 2) };
+            let (len, start) = if short == 126 {
+                (ip::port(&wire, at + 2).into(), at + 4)
+            } else {
+                (short, at + 2)
+            };
             let (mask, data) = (&wire[start..start + 4], &wire[start + 4..start + 4 + len]);
             let data: Vec<u8> = data.iter().zip(mask.iter().cycle()).map(|(b, m)| b ^ m).collect();
             messages.push(data[38..].to_vec());
@@ -807,19 +888,29 @@ mod tests {
     #[test]
     fn ping_yes_everything_else_no() {
         let (mut node, keys, mut laptop) = node();
-        let pong = exchange(&mut node, &keys, &mut laptop, &build(ICMP, LAPTOP, OWN, (1, 1), b"x"));
+        let pong = exchange(
+            &mut node,
+            &keys,
+            &mut laptop,
+            &build(ICMP, LAPTOP, OWN, (1, 1), b"x"),
+        );
         assert!(pong.len() == 1 && checksums_ok(&pong[0]) && pong[0][20] == 0);
         for refused in [
-            build(TCP, LAPTOP, OWN, (1, 80), &[]),              // no service here
+            build(TCP, LAPTOP, OWN, (1, 80), &[]), // no service here
             build(TCP, [100, 64, 0, 3], [1, 1, 1, 1], (1, 80), &[]), // stolen address
-            build(TCP, LAPTOP, [100, 64, 0, 3], (1, 80), &[]),  // other peers are not our business
+            build(TCP, LAPTOP, [100, 64, 0, 3], (1, 80), &[]), // other peers are not our business
             build(UDP, LAPTOP, [224, 0, 0, 251], (1, 5353), &[]),
         ] {
             assert!(exchange(&mut node, &keys, &mut laptop, &refused).is_empty());
             assert!(node.wan_out.is_empty());
         }
         node.route_rules.clear();
-        exchange(&mut node, &keys, &mut laptop, &build(TCP, LAPTOP, [1, 1, 1, 1], (1, 80), &[]));
+        exchange(
+            &mut node,
+            &keys,
+            &mut laptop,
+            &build(TCP, LAPTOP, [1, 1, 1, 1], (1, 80), &[]),
+        );
         assert!(node.wan_out.is_empty());
     }
 }

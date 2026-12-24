@@ -37,15 +37,25 @@ impl WebSocket {
             )
             .bytes(),
         );
-        let accept = base64::encode(&Sha1::digest(format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11")));
-        Self { input: Vec::new(), message: Vec::new(), accept: Some(accept) }
+        let accept = base64::encode(&Sha1::digest(format!(
+            "{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+        )));
+        Self {
+            input: Vec::new(),
+            message: Vec::new(),
+            accept: Some(accept),
+        }
     }
 
     pub fn receive(&mut self, data: &[u8], events: &mut Vec<Event>) -> Result<(), Broken> {
         self.input.extend_from_slice(data);
         if let Some(accept) = &self.accept {
             let Some(end) = self.input.windows(4).position(|w| w == b"\r\n\r\n") else {
-                return if self.input.len() > 4096 { Err(Broken("no answer to the upgrade")) } else { Ok(()) };
+                return if self.input.len() > 4096 {
+                    Err(Broken("no answer to the upgrade"))
+                } else {
+                    Ok(())
+                };
             };
             let head = String::from_utf8_lossy(&self.input[..end]).into_owned();
             let accepted = head.lines().any(|line| {
@@ -87,7 +97,9 @@ impl WebSocket {
 /// Opcode, whether it is the last fragment, and the range of the payload, once the frame is complete.
 #[allow(clippy::type_complexity)]
 fn frame(data: &[u8]) -> Result<Option<(u8, bool, core::ops::Range<usize>)>, Broken> {
-    let [first, second, ..] = data else { return Ok(None) };
+    let [first, second, ..] = data else {
+        return Ok(None);
+    };
     if second & 0x80 != 0 {
         return Err(Broken("masked frame from the server"));
     }
@@ -141,7 +153,8 @@ mod tests {
         // Key and answer from the RFC.
         let mut ws = WebSocket::new("h", "/relay", *b"the sample nonce", &mut out);
         assert!(String::from_utf8_lossy(&out).contains("Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ=="));
-        let mut wire = b"HTTP/1.1 101 OK\r\nsec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n".to_vec();
+        let mut wire =
+            b"HTTP/1.1 101 OK\r\nsec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n".to_vec();
         wire.extend(b"\x02\x02he\x80\x03llo\x89\x01p\x82\x7e\x00\xc8");
         wire.extend([7; 200]);
         let mut events = Vec::new();
@@ -150,13 +163,24 @@ mod tests {
         }
         assert_eq!(
             events,
-            [Event::Open, Event::Message(b"hello".to_vec()), Event::Ping(b"p".to_vec()), Event::Message([7; 200].to_vec())]
+            [
+                Event::Open,
+                Event::Message(b"hello".to_vec()),
+                Event::Ping(b"p".to_vec()),
+                Event::Message([7; 200].to_vec())
+            ]
         );
     }
 
     #[test]
     fn refuses_a_wrong_answer() {
         let mut ws = WebSocket::new("h", "/", [0; 16], &mut Vec::new());
-        assert!(ws.receive(b"HTTP/1.1 101 OK\r\nSec-WebSocket-Accept: x\r\n\r\n", &mut Vec::new()).is_err());
+        assert!(
+            ws.receive(
+                b"HTTP/1.1 101 OK\r\nSec-WebSocket-Accept: x\r\n\r\n",
+                &mut Vec::new()
+            )
+            .is_err()
+        );
     }
 }

@@ -9,7 +9,9 @@ pub const UDP: u8 = 17;
 
 /// Adds up 16-bit words in ones' complement.
 pub fn sum(data: &[u8], start: u32) -> u32 {
-    let words = data.chunks(2).map(|c| u32::from(c[0]) << 8 | c.get(1).map_or(0, |&b| b.into()));
+    let words = data
+        .chunks(2)
+        .map(|c| u32::from(c[0]) << 8 | c.get(1).map_or(0, |&b| b.into()));
     words.fold(start, |sum, word| sum + word)
 }
 
@@ -41,7 +43,9 @@ pub fn is_fragment(packet: &[u8]) -> bool {
 }
 
 pub fn port(packet: &[u8], at: usize) -> u16 {
-    packet.get(at..at + 2).map_or(0, |b| u16::from_be_bytes([b[0], b[1]]))
+    packet
+        .get(at..at + 2)
+        .map_or(0, |b| u16::from_be_bytes([b[0], b[1]]))
 }
 
 /// The answer "no route" to an IPv6 packet, so that programs switch to IPv4 right away.
@@ -78,13 +82,19 @@ impl Prefix {
     pub fn parse(text: &str) -> Option<Self> {
         let (ip, bits) = text.split_once('/').unwrap_or((text, "32"));
         let ip: core::net::Ipv4Addr = ip.parse().ok()?;
-        Some(Self { ip: ip.octets(), bits: bits.parse().ok().filter(|&b| b <= 32)? })
+        Some(Self {
+            ip: ip.octets(),
+            bits: bits.parse().ok().filter(|&b| b <= 32)?,
+        })
     }
 
     /// Address bytes, then the length.
     pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
         let &[a, b, c, d, bits] = bytes else { return None };
-        (bits <= 32).then_some(Self { ip: [a, b, c, d], bits })
+        (bits <= 32).then_some(Self {
+            ip: [a, b, c, d],
+            bits,
+        })
     }
 
     pub fn contains(&self, ip: Ip) -> bool {
@@ -107,7 +117,9 @@ pub struct Rule {
 
 /// Whether the rules let a packet pass: refusals win, and without a match it is refused.
 pub fn allowed(rules: &[Rule], packet: &[u8]) -> bool {
-    let Some(header) = header_len(packet) else { return false };
+    let Some(header) = header_len(packet) else {
+        return false;
+    };
     let (source, destination, protocol) = (source(packet), destination(packet), packet[9]);
     let matches = |rule: &&Rule| {
         let ports = rule.ports.is_none_or(|(from, to)| {
@@ -147,7 +159,11 @@ pub mod tests {
             }
         };
         l4.extend(data);
-        let pseudo = if protocol == ICMP { 0 } else { sum(&from, sum(&to, u32::from(protocol) + len as u32)) };
+        let pseudo = if protocol == ICMP {
+            0
+        } else {
+            sum(&from, sum(&to, u32::from(protocol) + len as u32))
+        };
         let checksum = !fold(sum(&l4, pseudo));
         l4[checksum_at..checksum_at + 2].copy_from_slice(&checksum.to_be_bytes());
         let mut p = std::vec![0x45, 0];
@@ -162,7 +178,11 @@ pub mod tests {
     }
 
     pub fn checksums_ok(p: &[u8]) -> bool {
-        let pseudo = if p[9] == ICMP { 0 } else { sum(&p[12..20], u32::from(p[9]) + p.len() as u32 - 20) };
+        let pseudo = if p[9] == ICMP {
+            0
+        } else {
+            sum(&p[12..20], u32::from(p[9]) + p.len() as u32 - 20)
+        };
         fold(sum(&p[..20], 0)) == 0xFFFF && fold(sum(&p[20..], pseudo)) == 0xFFFF
     }
 
@@ -172,7 +192,10 @@ pub mod tests {
         packet.extend((1..=32).collect::<Vec<u8>>());
         packet.extend([9; 21]);
         let answer = refuse_ipv6(&packet).unwrap();
-        assert_eq!((&answer[8..24], &answer[24..40]), (&packet[24..40], &packet[8..24]));
+        assert_eq!(
+            (&answer[8..24], &answer[24..40]),
+            (&packet[24..40], &packet[8..24])
+        );
         assert_eq!(answer[48..], packet);
         assert_eq!(fold(sum(&answer[8..], 58 + answer.len() as u32 - 40)), 0xFFFF);
         // No answer to an error, that could go on forever, and none to garbage.
@@ -201,10 +224,16 @@ pub mod tests {
         let me = [100, 64, 0, 1];
         assert!(allowed(&[rule(true, None)], &tcp(me, 80)));
         assert!(!allowed(&[rule(true, None)], &tcp([100, 64, 0, 2], 80)));
-        assert!(!allowed(&[rule(true, None)], &build(UDP, me, [1, 1, 1, 1], (999, 80), &[])));
+        assert!(!allowed(
+            &[rule(true, None)],
+            &build(UDP, me, [1, 1, 1, 1], (999, 80), &[])
+        ));
         assert!(allowed(&[rule(true, Some((80, 90)))], &tcp(me, 90)));
         assert!(!allowed(&[rule(true, Some((80, 90)))], &tcp(me, 91)));
-        assert!(!allowed(&[rule(true, None), rule(false, Some((80, 80)))], &tcp(me, 80)));
+        assert!(!allowed(
+            &[rule(true, None), rule(false, Some((80, 80)))],
+            &tcp(me, 80)
+        ));
         assert!(!allowed(&[], &tcp(me, 80)));
     }
 }

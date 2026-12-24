@@ -27,8 +27,15 @@ impl Settings {
             return settings;
         }
         let bytes: Vec<u8> = words[3..].iter().flat_map(|w| w.to_le_bytes()).collect();
-        if let Some(text) = bytes.get(..words[1] as usize).filter(|text| checksum(text) == words[2]) {
-            for (key, value) in core::str::from_utf8(text).unwrap_or("").lines().filter_map(|l| l.split_once('=')) {
+        if let Some(text) = bytes
+            .get(..words[1] as usize)
+            .filter(|text| checksum(text) == words[2])
+        {
+            for (key, value) in core::str::from_utf8(text)
+                .unwrap_or("")
+                .lines()
+                .filter_map(|l| l.split_once('='))
+            {
                 settings.set(key, value);
             }
         }
