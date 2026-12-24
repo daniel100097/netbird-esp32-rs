@@ -5,7 +5,7 @@ extern crate alloc;
 
 pub mod certificate;
 
-use alloc::{boxed::Box, format, string::String, vec, vec::Vec};
+use alloc::{boxed::Box, format, string::String, vec};
 use core::cell::RefCell;
 
 use certificate::{Provider, Rng, Roots};
@@ -116,11 +116,18 @@ impl Shared {
         };
         let send = async {
             let signal = if kind == Kind::Management { &self.management } else { &self.relay };
+            // Small enough for the record of a packet, large enough for several small ones.
+            let mut buffer = vec![0; WRITE_BUFFER - 256];
             loop {
-                let out: Vec<u8> = match kind {
-                    Kind::Management => self.node.borrow_mut().mgmt_out(),
-                    Kind::Relay => core::mem::take(&mut self.node.borrow_mut().relay_out),
+                let mut node = self.node.borrow_mut();
+                let out: &[u8] = match kind {
+                    Kind::Management => &node.mgmt_out(),
+                    Kind::Relay => {
+                        let len = node.relay_out(&mut buffer);
+                        &buffer[..len]
+                    }
                 };
+                drop(node);
                 if out.is_empty() {
                     signal.wait().await;
                     if kind == Kind::Relay && self.node.borrow().relay_silent(now()) {
@@ -128,7 +135,7 @@ impl Shared {
                     }
                     continue;
                 }
-                tls_writer.write_all(&out).await.map_err(|e| format!("{e:?}"))?;
+                tls_writer.write_all(out).await.map_err(|e| format!("{e:?}"))?;
                 tls_writer.flush().await.map_err(|e| format!("{e:?}"))?;
             }
         };

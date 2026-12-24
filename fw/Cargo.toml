@@ -10,6 +10,10 @@ name  = "exit-node-fw"
 path  = "src/main.rs"
 test  = false
 
+[features]
+# Uses the private test network of testnet.sh, see build.rs.
+testnet = []
+
 [dependencies]
 critical-section       = "1.2.0"
 embassy-executor       = "0.10.0"
@@ -18,7 +22,7 @@ embassy-net            = { version = "0.9.1", features = ["dhcpv4", "dns", "medi
 embassy-net-driver     = "0.2"
 embassy-time           = "0.5.0"
 esp-alloc              = { version = "0.12.0", features = ["esp32c6"] }
-esp-backtrace          = { version = "0.21.0", features = ["esp32c6", "panic-handler", "println"] }
+esp-backtrace          = { version = "0.21.0", features = ["custom-halt", "esp32c6", "panic-handler", "println"] }
 esp-bootloader-esp-idf = { version = "0.7.0", features = ["esp32c6"] }
 esp-hal                = { version = "~1.3.0", features = ["esp32c6", "unstable"] }
 esp-println            = { version = "0.19.0", default-features = false, features = ["critical-section", "esp32c6", "jtag-serial", "log-04"] }

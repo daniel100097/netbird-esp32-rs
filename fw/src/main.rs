@@ -17,9 +17,12 @@ use alloc::string::{String, ToString};
 use core::cell::RefCell;
 
 use embassy_executor::Spawner;
-use embassy_futures::join::{join, join5};
+use embassy_futures::{
+    join::{join, join5},
+    select::select,
+};
 use embassy_net::{
-    Runner, Stack, StackResources,
+    IpEndpoint, Runner, Stack, StackResources,
     dns::DnsQueryType,
     tcp::TcpSocket,
     udp::{PacketMetadata, UdpSocket},
@@ -31,6 +34,7 @@ use esp_hal::{
     clock::CpuClock,
     flash::Flash,
     rng::Rng as HardwareRng,
+    rtc_cntl::{Rtc, RwdtStage},
     system::software_reset,
     timer::timg::TimerGroup,
     usb::usb_serial_jtag::UsbSerialJtag,
@@ -45,7 +49,7 @@ use netbird_core::{
 };
 use netbird_net::{
     Kind, Shared,
-    certificate::{LETS_ENCRYPT, Rng, set_time},
+    certificate::{Rng, Roots, set_time},
     now,
 };
 use router::{Link, Router};
@@ -54,11 +58,27 @@ use static_cell::StaticCell;
 
 esp_bootloader_esp_idf::esp_app_desc!();
 
+/// Address of the private test network, instead of the server from the settings.
+#[cfg(feature = "testnet")]
+const TESTNET: Option<&str> = Some(env!("TESTNET_ADDRESS"));
+#[cfg(not(feature = "testnet"))]
+const TESTNET: Option<&str> = None;
+#[cfg(feature = "testnet")]
+const ROOTS: &Roots = &[include_bytes!(env!("TESTNET_CA"))];
+#[cfg(not(feature = "testnet"))]
+const ROOTS: &Roots = netbird_net::certificate::LETS_ENCRYPT;
+
 const NEEDED: [&str; 3] = ["wifi_ssid", "wifi_password", "host"];
 
 /// Real randomness while the radio is on.
 fn random(out: &mut [u8]) {
     HardwareRng::new().read(out);
+}
+
+/// Runs after the message of a panic. Nobody is there to press a button, so start again.
+#[unsafe(no_mangle)]
+fn custom_halt() -> ! {
+    software_reset()
 }
 
 #[esp_rtos::main]
@@ -73,7 +93,7 @@ async fn main(spawner: Spawner) -> ! {
     let usb = UsbSerialJtag::new(p.USB_DEVICE, p.GPIO13, p.GPIO12, Default::default()).unwrap();
     let mut flash = Flash::new(p.FLASH, Default::default()).unwrap();
     let mut settings = Settings::load(&mut flash);
-    println!("exit-node-fw {}", env!("CARGO_PKG_VERSION"));
+    println!("exit-node-fw {}, started by {:?}", env!("CARGO_PKG_VERSION"), esp_hal::system::reset_reason());
 
     if let Some(missing) = NEEDED.iter().find(|key| settings.get(key).is_none()) {
         println!("setting {missing} is missing, waiting for !set and !save");
@@ -103,12 +123,19 @@ async fn main(spawner: Spawner) -> ! {
     });
 
     let text = |key: &str| settings.get(key).map(ToString::to_string);
-    let config = Config {
+    #[cfg_attr(not(feature = "testnet"), allow(unused_mut))]
+    let mut config = Config {
         host: text("host").unwrap(),
         setup_key: text("setup_key"),
         name: text("name").unwrap_or("esp32c6-exit-node".into()),
         private_key,
     };
+    #[cfg(feature = "testnet")]
+    {
+        // Another identity, the real one stays private.
+        (config.host, config.setup_key) = ("nb.test".into(), Some(env!("TESTNET_KEY").into()));
+        config.private_key = [0x42; 32];
+    }
     static SHARED: StaticCell<Shared> = StaticCell::new();
     static LINK: StaticCell<Link> = StaticCell::new();
     let shared: &'static Shared = SHARED.init(Shared::new(Node::new(config, random)));
@@ -132,12 +159,26 @@ async fn main(spawner: Spawner) -> ! {
     spawner.spawn(stay_connected(wifi).unwrap());
     spawner.spawn(serve_console(console, shared).unwrap());
 
+    // Restarts the chip if the main loop hangs.
+    let mut watchdog = Rtc::new(p.RTC_TIMER).rwdt;
+    watchdog.set_timeout(RwdtStage::Stage0, esp_hal::time::Duration::from_secs(30));
+    watchdog.enable();
+
     // Without the time no certificate is valid.
-    stack.wait_config_up().await;
-    learn_lan(stack, shared, link);
-    while !set_clock(stack, shared).await {
-        Timer::after_secs(2).await;
-    }
+    let start = async {
+        stack.wait_config_up().await;
+        learn_lan(stack, shared, link);
+        while !set_clock(stack, shared).await {
+            Timer::after_secs(2).await;
+        }
+    };
+    let feed = async {
+        loop {
+            watchdog.feed();
+            Timer::after_secs(1).await;
+        }
+    };
+    select(start, feed).await;
 
     let wan = async {
         loop {
@@ -150,6 +191,7 @@ async fn main(spawner: Spawner) -> ! {
     let tick = async {
         loop {
             shared.with(|node| node.tick(now()));
+            watchdog.feed();
             Timer::after_secs(1).await;
         }
     };
@@ -224,22 +266,31 @@ async fn connect(stack: Stack<'static>, shared: &Shared, kind: Kind) {
         socket.set_timeout(Some(Duration::from_secs(60)));
         socket.set_keep_alive(Some(Duration::from_secs(20)));
         socket.set_nagle_enabled(false);
-        let addresses = with_timeout(Duration::from_secs(10), stack.dns_query(&host, DnsQueryType::A)).await;
-        let reason = match addresses {
-            Ok(Ok(addresses)) if !addresses.is_empty() => match socket.connect((addresses[0], 443)).await {
+        let reason = match find_server(stack, &host).await {
+            Some(server) => match socket.connect(server).await {
                 Ok(()) => {
                     let (reader, writer) = socket.split();
-                    shared.connection(kind, reader, writer, LETS_ENCRYPT, Rng(random)).await
+                    shared.connection(kind, reader, writer, ROOTS, Rng(random)).await
                 }
                 Err(e) => alloc::format!("{e:?}"),
             },
-            _ => "cannot find the address of the server".into(),
+            None => "cannot find the address of the server".into(),
         };
         socket.abort();
         println!("{} lost: {reason}", if kind == Kind::Relay { "relay" } else { "management" });
         // Do not hurry when it fails again and again.
         pause = if now() - started > 60_000 { 1 } else { (pause * 2).min(60) };
     }
+}
+
+async fn find_server(stack: Stack<'static>, host: &str) -> Option<IpEndpoint> {
+    if let Some(address) = TESTNET {
+        let address: core::net::SocketAddrV4 = address.parse().ok()?;
+        return Some((*address.ip(), address.port()).into());
+    }
+    let query = stack.dns_query(host, DnsQueryType::A);
+    let addresses = with_timeout(Duration::from_secs(10), query).await.ok()?.ok()?;
+    Some((*addresses.first()?, 443).into())
 }
 
 /// Asks a time server (SNTP).

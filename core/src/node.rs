@@ -39,7 +39,9 @@ const SIGNAL_RETRY_MS: u64 = 5_000;
 /// The relay sends a health check every 25 seconds.
 const RELAY_SILENCE_MS: u64 = 40_000;
 /// More waiting data than this means that the relay connection is too slow: drop, like any router.
+/// The buffer has this size from the start, growing one would need memory in one large piece.
 const RELAY_QUEUE: usize = 24 * 1024;
+const RELAY_BUFFER: usize = RELAY_QUEUE + 2 * 1024;
 const WAN_QUEUE: usize = 24;
 const MAX_PEERS: usize = 64;
 /// Larger packets from the internet would not fit through the tunnel.
@@ -142,7 +144,7 @@ pub struct Node {
     nat: Nat,
     /// Our address in the Wi-Fi.
     pub wan: Option<Ip>,
-    pub relay_out: Vec<u8>,
+    relay_out: Vec<u8>,
     pub wan_out: VecDeque<Vec<u8>>,
     status: Status,
 }
@@ -163,7 +165,7 @@ impl Node {
             route_rules: Vec::new(),
             nat: Nat::default(),
             wan: None,
-            relay_out: Vec::new(),
+            relay_out: Vec::with_capacity(RELAY_BUFFER),
             wan_out: VecDeque::new(),
             status: Status::default(),
         }
@@ -509,6 +511,14 @@ impl Node {
             }
         }
         Ok(())
+    }
+
+    /// Moves bytes for the relay to `to`. Returns how many.
+    pub fn relay_out(&mut self, to: &mut [u8]) -> usize {
+        let len = self.relay_out.len().min(to.len());
+        to[..len].copy_from_slice(&self.relay_out[..len]);
+        self.relay_out.drain(..len);
+        len
     }
 
     fn relay_put(&mut self, parts: &[&[u8]]) {

@@ -3,6 +3,8 @@
 #   testnet.sh up      server (nbt-server) and an official client (nbt-laptop)
 #   testnet.sh node    runs our client (nbt-node) and makes it the exit node
 #   testnet.sh down
+# With PUBLISH=ADDRESS:PORT the server can also be reached from outside, for tests with the chip:
+# tools/flash.sh exit-node with TESTNET=ADDRESS:PORT uses it, with the settings from $STATE.
 # nbt-web stands for the internet, only nbt-node can reach it. State goes to $STATE, all throwaway.
 set -euo pipefail
 version=0.85.2
@@ -51,7 +53,7 @@ server:
 C
     docker network create nbt >/dev/null
     # Files go in by copy, the Docker host may not share our file system.
-    docker create -q --name nbt-server --network nbt --network-alias nb.test -v /var/lib/netbird -e NB_SETUP_PAT_ENABLED=true \
+    docker create -q --name nbt-server --network nbt --network-alias nb.test -v /var/lib/netbird ${PUBLISH:+-p "$PUBLISH:443"} -e NB_SETUP_PAT_ENABLED=true \
       netbirdio/netbird-server:$version >/dev/null
     tar -c config.yaml chain.pem server.key | docker cp -q - nbt-server:/etc/netbird 2>/dev/null ||
       { mkdir -p t/netbird && cp config.yaml chain.pem server.key t/netbird && docker cp -q t/netbird nbt-server:/etc/; }

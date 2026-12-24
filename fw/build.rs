@@ -1,4 +1,5 @@
 fn main() {
+    testnet();
     linker_be_nice();
     // make sure linkall.x is the last linker script (otherwise might cause problems with flip-link)
     println!("cargo:rustc-link-arg=-Tlinkall.x");
@@ -67,4 +68,19 @@ fn linker_be_nice() {
         "cargo:rustc-link-arg=--error-handling-script={}",
         std::env::current_exe().unwrap().display()
     );
+}
+
+/// Passes the settings of the private test network to the firmware.
+fn testnet() {
+    println!("cargo:rerun-if-env-changed=TESTNET");
+    println!("cargo:rerun-if-env-changed=STATE");
+    if std::env::var_os("CARGO_FEATURE_TESTNET").is_none() {
+        return;
+    }
+    let state = std::env::var("STATE").unwrap_or("/tmp/nb-testnet".into());
+    let key = std::fs::read_to_string(format!("{state}/setup-key")).expect("run testnet.sh up first");
+    println!("cargo:rerun-if-changed={state}/setup-key");
+    println!("cargo:rustc-env=TESTNET_KEY={}", key.trim());
+    println!("cargo:rustc-env=TESTNET_CA={state}/ca.der");
+    println!("cargo:rustc-env=TESTNET_ADDRESS={}", std::env::var("TESTNET").expect("TESTNET=ADDRESS:PORT"));
 }
