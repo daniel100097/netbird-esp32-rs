@@ -81,6 +81,7 @@ impl Shared {
         roots: &Roots,
         rng: Rng,
     ) -> Result<(), String> {
+        let started = now();
         let halves = (RefCell::new(reader), RefCell::new(writer));
         let (mut read_buffer, mut write_buffer) = (vec![0; READ_BUFFER], vec![0; WRITE_BUFFER]);
         let mut tls: TlsConnection<_, Aes128GcmSha256> =
@@ -95,6 +96,7 @@ impl Shared {
             let opened = with_timeout(Duration::from_secs(30), open).await;
             opened.map_err(|_| "TLS: timeout")?.map_err(|e| format!("TLS: {e:?}"))?;
         }
+        log::info!("TLS handshake took {} ms", now() - started);
         self.with(|node| match kind {
             Kind::Management => node.mgmt_connected(),
             Kind::Relay => node.relay_connected(now()),

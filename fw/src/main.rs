@@ -116,12 +116,15 @@ async fn main(spawner: Spawner) -> ! {
     println!("public key {}", shared.node.borrow().public_key());
     let console = CONSOLE.init(Console { usb, flash, settings, line: String::new() }.into());
 
+    // Some networks have a second DHCP server that refuses what the first one has granted.
+    let mut dhcp = embassy_net::DhcpConfig::default();
+    dhcp.ignore_naks = true;
     static RESOURCES: StaticCell<StackResources<6>> = StaticCell::new();
     let mut seed = [0; 8];
     random(&mut seed);
     let (stack, runner) = embassy_net::new(
         Router { wifi: interface, shared, link },
-        embassy_net::Config::dhcpv4(Default::default()),
+        embassy_net::Config::dhcpv4(dhcp),
         RESOURCES.init(StackResources::new()),
         u64::from_le_bytes(seed),
     );
@@ -151,12 +154,16 @@ async fn main(spawner: Spawner) -> ! {
         }
     };
     let lan = async {
+        let mut last = stack.config_v4();
         loop {
-            stack.wait_config_down().await;
-            link.reset();
-            shared.with(|node| node.wan = None);
-            stack.wait_config_up().await;
-            learn_lan(stack, shared, link);
+            Timer::after_secs(1).await;
+            let config = stack.config_v4();
+            if config != last {
+                link.reset();
+                shared.with(|node| node.wan = None);
+                learn_lan(stack, shared, link);
+                last = config;
+            }
         }
     };
     let clock = async {
