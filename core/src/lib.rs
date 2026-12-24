@@ -9,5 +9,8 @@ extern crate alloc;
 pub mod base64;
 pub mod h2;
 mod huffman;
+pub mod ip;
+pub mod nat;
 pub mod proto;
 pub mod ws;
+pub mod wg;
