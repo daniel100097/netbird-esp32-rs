@@ -1,0 +1,356 @@
+//! A NetBird exit node on an ESP32-C6.
+//!
+//! Lines on the USB serial port:
+//! - `!set KEY VALUE`   changes a setting: wifi_ssid, wifi_password, host, name, setup_key
+//! - `!save`            stores the settings and restarts
+//! - `!forget`          deletes the identity, the device then registers as a new peer
+//! - `!status`          shows what is going on
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+mod router;
+mod settings;
+
+use alloc::string::{String, ToString};
+use core::cell::RefCell;
+
+use embassy_executor::Spawner;
+use embassy_futures::join::{join, join5};
+use embassy_net::{
+    Runner, Stack, StackResources,
+    dns::DnsQueryType,
+    tcp::TcpSocket,
+    udp::{PacketMetadata, UdpSocket},
+};
+use embassy_time::{Duration, Timer, with_timeout};
+use esp_backtrace as _;
+use esp_hal::{
+    Blocking,
+    clock::CpuClock,
+    flash::Flash,
+    rng::Rng as HardwareRng,
+    system::software_reset,
+    timer::timg::TimerGroup,
+    usb::usb_serial_jtag::UsbSerialJtag,
+};
+use esp_println::println;
+use esp_radio::wifi::{
+    AuthenticationMethodConfig, Config as WifiConfig, Interface, WifiController, sta::StationConfig,
+};
+use netbird_core::{
+    base64,
+    node::{Config, Node},
+};
+use netbird_net::{
+    Kind, Shared,
+    certificate::{LETS_ENCRYPT, Rng, set_time},
+    now,
+};
+use router::{Link, Router};
+use settings::Settings;
+use static_cell::StaticCell;
+
+esp_bootloader_esp_idf::esp_app_desc!();
+
+const NEEDED: [&str; 3] = ["wifi_ssid", "wifi_password", "host"];
+
+/// Real randomness while the radio is on.
+fn random(out: &mut [u8]) {
+    HardwareRng::new().read(out);
+}
+
+#[esp_rtos::main]
+async fn main(spawner: Spawner) -> ! {
+    let p = esp_hal::init(esp_hal::Config::default().with_cpu_clock(CpuClock::max()));
+    esp_println::logger::init_logger_from_env();
+    esp_alloc::heap_allocator!(#[esp_hal::ram(reclaimed)] size: esp_bootloader_esp_idf::RECLAIMED_MEMORY_SIZE);
+    esp_alloc::heap_allocator!(size: 270 * 1024);
+    esp_rtos::start(TimerGroup::new(p.TIMG0).timer0);
+
+    static CONSOLE: StaticCell<RefCell<Console>> = StaticCell::new();
+    let usb = UsbSerialJtag::new(p.USB_DEVICE, p.GPIO13, p.GPIO12, Default::default()).unwrap();
+    let mut flash = Flash::new(p.FLASH, Default::default()).unwrap();
+    let mut settings = Settings::load(&mut flash);
+    println!("exit-node-fw {}", env!("CARGO_PKG_VERSION"));
+
+    if let Some(missing) = NEEDED.iter().find(|key| settings.get(key).is_none()) {
+        println!("setting {missing} is missing, waiting for !set and !save");
+        let mut console = Console { usb, flash, settings, line: String::new() };
+        loop {
+            console.poll(None);
+            Timer::after_millis(20).await;
+        }
+    }
+
+    // The radio also feeds the random numbers, so it comes before the key.
+    let mut wifi = WifiController::new(p.WIFI, Default::default()).unwrap();
+    let station = StationConfig::default()
+        .with_ssid(settings.get("wifi_ssid").unwrap().try_into().expect("wifi_ssid"))
+        .with_authentication(AuthenticationMethodConfig::Wpa2Personal(
+            settings.get("wifi_password").unwrap().try_into().expect("wifi_password"),
+        ));
+    wifi.set_config(&WifiConfig::Station(station)).unwrap();
+    let interface = Interface::station();
+    let private_key = settings.get("private_key").and_then(base64::decode).and_then(|k| k.try_into().ok());
+    let private_key: [u8; 32] = private_key.unwrap_or_else(|| {
+        let mut key = [0; 32];
+        random(&mut key);
+        settings.set("private_key", &base64::encode(&key));
+        println!("new identity, saved: {}", settings.save(&mut flash));
+        key
+    });
+
+    let text = |key: &str| settings.get(key).map(ToString::to_string);
+    let config = Config {
+        host: text("host").unwrap(),
+        setup_key: text("setup_key"),
+        name: text("name").unwrap_or("esp32c6-exit-node".into()),
+        private_key,
+    };
+    static SHARED: StaticCell<Shared> = StaticCell::new();
+    static LINK: StaticCell<Link> = StaticCell::new();
+    let shared: &'static Shared = SHARED.init(Shared::new(Node::new(config, random)));
+    let link: &'static Link = LINK.init(Link::default());
+    println!("public key {}", shared.node.borrow().public_key());
+    let console = CONSOLE.init(Console { usb, flash, settings, line: String::new() }.into());
+
+    static RESOURCES: StaticCell<StackResources<6>> = StaticCell::new();
+    let mut seed = [0; 8];
+    random(&mut seed);
+    let (stack, runner) = embassy_net::new(
+        Router { wifi: interface, shared, link },
+        embassy_net::Config::dhcpv4(Default::default()),
+        RESOURCES.init(StackResources::new()),
+        u64::from_le_bytes(seed),
+    );
+    spawner.spawn(network(runner).unwrap());
+    spawner.spawn(stay_connected(wifi).unwrap());
+    spawner.spawn(serve_console(console, shared).unwrap());
+
+    // Without the time no certificate is valid.
+    stack.wait_config_up().await;
+    learn_lan(stack, shared, link);
+    while !set_clock(stack, shared).await {
+        Timer::after_secs(2).await;
+    }
+
+    let wan = async {
+        loop {
+            shared.wan.wait().await;
+            if !shared.node.borrow().wan_out.is_empty() {
+                link.wake();
+            }
+        }
+    };
+    let tick = async {
+        loop {
+            shared.with(|node| node.tick(now()));
+            Timer::after_secs(1).await;
+        }
+    };
+    let lan = async {
+        loop {
+            stack.wait_config_down().await;
+            link.reset();
+            shared.with(|node| node.wan = None);
+            stack.wait_config_up().await;
+            learn_lan(stack, shared, link);
+        }
+    };
+    let clock = async {
+        loop {
+            Timer::after_secs(3600).await;
+            set_clock(stack, shared).await;
+        }
+    };
+    let connections = join(connect(stack, shared, Kind::Management), connect(stack, shared, Kind::Relay));
+    join5(connections, wan, tick, lan, clock).await;
+    unreachable!()
+}
+
+fn learn_lan(stack: Stack<'static>, shared: &Shared, link: &Link) {
+    if let Some(config) = stack.config_v4() {
+        let ip = config.address.address().octets();
+        println!("Wi-Fi address {}", config.address);
+        link.gateway.set(config.gateway.map(|gateway| gateway.octets()));
+        shared.with(|node| node.wan = Some(ip));
+    }
+}
+
+#[embassy_executor::task]
+async fn network(mut runner: Runner<'static, Router>) {
+    runner.run().await;
+}
+
+#[embassy_executor::task]
+async fn stay_connected(mut wifi: WifiController<'static>) {
+    loop {
+        match wifi.connect_async().await {
+            Ok(info) => {
+                println!("Wi-Fi connected on channel {}", info.channel);
+                let reason = wifi.wait_for_disconnect_async().await;
+                println!("Wi-Fi lost: {:?}", reason.map(|r| r.reason));
+            }
+            Err(e) => println!("Wi-Fi: {e:?}"),
+        }
+        Timer::after_secs(3).await;
+    }
+}
+
+/// Keeps one of the connections to the server open.
+async fn connect(stack: Stack<'static>, shared: &Shared, kind: Kind) {
+    // The relay carries all the traffic. Its window decides about the speed.
+    let (rx, tx) = if kind == Kind::Relay { (24 * 1024, 16 * 1024) } else { (4096, 4096) };
+    let (mut rx, mut tx) = (alloc::vec![0; rx], alloc::vec![0; tx]);
+    let mut pause = 1;
+    loop {
+        Timer::after_secs(pause).await;
+        stack.wait_config_up().await;
+        if kind == Kind::Relay && !shared.node.borrow().relay_wanted() {
+            continue;
+        }
+        let started = now();
+        let host = shared.node.borrow().host().to_string();
+        let mut socket = TcpSocket::new(stack, &mut rx, &mut tx);
+        socket.set_timeout(Some(Duration::from_secs(60)));
+        socket.set_keep_alive(Some(Duration::from_secs(20)));
+        socket.set_nagle_enabled(false);
+        let addresses = with_timeout(Duration::from_secs(10), stack.dns_query(&host, DnsQueryType::A)).await;
+        let reason = match addresses {
+            Ok(Ok(addresses)) if !addresses.is_empty() => match socket.connect((addresses[0], 443)).await {
+                Ok(()) => {
+                    let (reader, writer) = socket.split();
+                    shared.connection(kind, reader, writer, LETS_ENCRYPT, Rng(random)).await
+                }
+                Err(e) => alloc::format!("{e:?}"),
+            },
+            _ => "cannot find the address of the server".into(),
+        };
+        socket.abort();
+        println!("{} lost: {reason}", if kind == Kind::Relay { "relay" } else { "management" });
+        // Do not hurry when it fails again and again.
+        pause = if now() - started > 60_000 { 1 } else { (pause * 2).min(60) };
+    }
+}
+
+/// Asks a time server (SNTP).
+async fn set_clock(stack: Stack<'static>, shared: &Shared) -> bool {
+    const TIME_SERVER: &str = "pool.ntp.org";
+    /// Seconds from 1900 to 1970.
+    const EPOCH: u64 = 2_208_988_800;
+    let Ok(Ok(addresses)) =
+        with_timeout(Duration::from_secs(10), stack.dns_query(TIME_SERVER, DnsQueryType::A)).await
+    else {
+        return false;
+    };
+    let Some(&address) = addresses.first() else { return false };
+    let (mut rx_meta, mut tx_meta) = ([PacketMetadata::EMPTY; 2], [PacketMetadata::EMPTY; 2]);
+    let (mut rx, mut tx) = ([0; 128], [0; 128]);
+    let mut socket = UdpSocket::new(stack, &mut rx_meta, &mut rx, &mut tx_meta, &mut tx);
+    let mut request = [0; 48];
+    request[0] = 0x23; // version 4, client
+    random(&mut request[40..48]);
+    let mut answer = [0; 64];
+    if socket.bind(0).is_err() || socket.send_to(&request, (address, 123)).await.is_err() {
+        return false;
+    }
+    let received = with_timeout(Duration::from_secs(5), socket.recv_from(&mut answer)).await;
+    // The answer must quote our random number.
+    if !matches!(received, Ok(Ok((48.., _)))) || answer[24..32] != request[40..48] || answer[1] == 0 {
+        return false;
+    }
+    let part = |at: usize| u64::from(u32::from_be_bytes(answer[at..at + 4].try_into().unwrap()));
+    let Some(seconds) = part(40).checked_sub(EPOCH) else { return false };
+    let unix_ms = seconds * 1000 + (part(44) * 1000 >> 32);
+    set_time(seconds as u32);
+    shared.with(|node| node.set_clock(now(), unix_ms));
+    true
+}
+
+#[embassy_executor::task]
+async fn serve_console(console: &'static RefCell<Console>, shared: &'static Shared) {
+    let mut last = None;
+    loop {
+        console.borrow_mut().poll(Some(shared));
+        let mut status = shared.node.borrow().status(now());
+        // Traffic alone is no news.
+        (status.sent, status.received, status.refused, status.connections) = (0, 0, 0, 0);
+        if last.as_ref() != Some(&status) {
+            show_status(shared);
+            last = Some(status);
+        }
+        Timer::after_millis(50).await;
+    }
+}
+
+fn show_status(shared: &Shared) {
+    let s = shared.node.borrow().status(now());
+    let address = s.address.map_or(String::from("-"), |a| core::net::Ipv4Addr::from(a.ip).to_string());
+    let exit = s.routes.iter().any(|r| r.bits == 0);
+    println!(
+        "status: server {}, relay {}, address {address}, peers {}/{}, exit node {}, connections {}, \
+         out {} KB, in {} KB, refused {}, free memory {} KB, up {} s",
+        if s.synced { "ok" } else { "-" },
+        if s.relay { "ok" } else { "-" },
+        s.peers_up,
+        s.peers,
+        if exit { "yes" } else { "no" },
+        s.connections,
+        s.sent / 1024,
+        s.received / 1024,
+        s.refused,
+        esp_alloc::HEAP.free() / 1024,
+        now() / 1000,
+    );
+}
+
+struct Console {
+    usb: UsbSerialJtag<'static, Blocking>,
+    flash: Flash<'static, Blocking>,
+    settings: Settings,
+    line: String,
+}
+
+impl Console {
+    fn poll(&mut self, shared: Option<&Shared>) {
+        let mut byte = [0];
+        while matches!(self.usb.read_buffered(&mut byte), Ok(1)) {
+            match byte[0] {
+                b'\r' | b'\n' => {
+                    let line = core::mem::take(&mut self.line);
+                    self.command(&line, shared);
+                }
+                b if self.line.len() < 200 => self.line.push(b.into()),
+                _ => {}
+            }
+        }
+    }
+
+    fn command(&mut self, line: &str, shared: Option<&Shared>) {
+        // Values can contain spaces. They are never shown again.
+        let mut words = line.splitn(3, ' ');
+        match (words.next(), words.next(), words.next()) {
+            (Some("!set"), Some(key), value) => {
+                self.settings.set(key, value.unwrap_or(""));
+                println!("set {key}");
+            }
+            (Some("!save"), ..) => self.save(),
+            (Some("!forget"), ..) => {
+                self.settings.set("private_key", "");
+                self.save();
+            }
+            (Some("!status"), ..) => match shared {
+                Some(shared) => show_status(shared),
+                None => println!("status: waiting for settings"),
+            },
+            _ => {}
+        }
+    }
+
+    fn save(&mut self) {
+        println!("saved: {}", self.settings.save(&mut self.flash));
+        software_reset();
+    }
+}
