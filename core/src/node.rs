@@ -551,6 +551,12 @@ impl Node {
     // ---- Packets ----
 
     fn from_peer(&mut self, now: u64, i: usize, mut packet: Vec<u8>) {
+        if packet[0] >> 4 == 6 {
+            if let Some(answer) = ip::refuse_ipv6(&packet) {
+                self.to_peer(now, i, &answer);
+            }
+            return;
+        }
         let Some(header) = ip::header_len(&packet) else { return };
         let (source, destination) = (ip::source(&packet), ip::destination(&packet));
         let Some(own) = self.status.address else { return };

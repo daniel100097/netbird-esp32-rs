@@ -44,6 +44,29 @@ pub fn port(packet: &[u8], at: usize) -> u16 {
     packet.get(at..at + 2).map_or(0, |b| u16::from_be_bytes([b[0], b[1]]))
 }
 
+/// The answer "no route" to an IPv6 packet, so that programs switch to IPv4 right away.
+pub fn refuse_ipv6(packet: &[u8]) -> Option<Vec<u8>> {
+    const ICMPV6: u8 = 58;
+    let (source, destination) = (packet.get(8..24)?, packet.get(24..40)?);
+    let is_error = packet[6] == ICMPV6 && packet.get(40).is_none_or(|&kind| kind < 128);
+    if packet[0] >> 4 != 6 || is_error || destination[0] == 0xFF {
+        return None; // never answer errors or multicast
+    }
+    let quote = &packet[..packet.len().min(1232)];
+    let len = (8 + quote.len()) as u16;
+    let mut answer = Vec::with_capacity(48 + quote.len());
+    answer.extend([0x60, 0, 0, 0]);
+    answer.extend(len.to_be_bytes());
+    answer.extend([ICMPV6, 64]);
+    answer.extend_from_slice(destination);
+    answer.extend_from_slice(source);
+    answer.extend([1, 0, 0, 0, 0, 0, 0, 0]); // destination unreachable, no route
+    answer.extend_from_slice(quote);
+    let checksum = !fold(sum(&answer[8..], u32::from(ICMPV6) + u32::from(len)));
+    answer[42..44].copy_from_slice(&checksum.to_be_bytes());
+    Some(answer)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Prefix {
     pub ip: Ip,
@@ -141,6 +164,19 @@ pub mod tests {
     pub fn checksums_ok(p: &[u8]) -> bool {
         let pseudo = if p[9] == ICMP { 0 } else { sum(&p[12..20], u32::from(p[9]) + p.len() as u32 - 20) };
         fold(sum(&p[..20], 0)) == 0xFFFF && fold(sum(&p[20..], pseudo)) == 0xFFFF
+    }
+
+    #[test]
+    fn ipv6_gets_an_answer() {
+        let mut packet = std::vec![0x60, 0, 0, 0, 0, 21, TCP, 64];
+        packet.extend((1..=32).collect::<Vec<u8>>());
+        packet.extend([9; 21]);
+        let answer = refuse_ipv6(&packet).unwrap();
+        assert_eq!((&answer[8..24], &answer[24..40]), (&packet[24..40], &packet[8..24]));
+        assert_eq!(answer[48..], packet);
+        assert_eq!(fold(sum(&answer[8..], 58 + answer.len() as u32 - 40)), 0xFFFF);
+        // No answer to an error, that could go on forever, and none to garbage.
+        assert!(refuse_ipv6(&answer).is_none() && refuse_ipv6(&packet[..39]).is_none());
     }
 
     #[test]

@@ -411,8 +411,13 @@ impl Tunnel {
             self.activate(session, now, out);
         }
         // Cut the padding off.
-        let len = usize::from(u16::from_be_bytes([*packet.get(2)?, *packet.get(3)?]));
-        (packet[0] >> 4 == 4 && (20..=packet.len()).contains(&len)).then(|| {
+        let word = |at: usize| packet.get(at..at + 2).map(|b| usize::from(u16::from_be_bytes([b[0], b[1]])));
+        let len = match packet.first()? >> 4 {
+            4 => word(2).filter(|&len| len >= 20)?,
+            6 => 40 + word(4)?,
+            _ => return None,
+        };
+        (len <= packet.len()).then(|| {
             packet.truncate(len);
             packet
         })
