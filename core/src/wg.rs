@@ -55,9 +55,10 @@ fn hmac(key: &[u8], parts: &[&[u8]]) -> Key {
 fn kdf<const N: usize>(key: &Key, input: &[u8]) -> [Key; N] {
     let secret = hmac(key, &[input]);
     let mut out = [[0; 32]; N];
-    for i in 0..N {
-        let previous = if i == 0 { &[][..] } else { &{ out[i - 1] }[..] };
-        out[i] = hmac(&secret, &[previous, &[i as u8 + 1]]);
+    let mut previous = &[][..];
+    for (i, key) in out.iter_mut().enumerate() {
+        *key = hmac(&secret, &[previous, &[i as u8 + 1]]);
+        previous = key;
     }
     out
 }
