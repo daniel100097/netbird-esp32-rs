@@ -607,7 +607,7 @@ impl Node {
     }
 
     /// Call it about once a second.
-    pub fn tick(&mut self, now: u64) -> Result<(), Lost> {
+    pub fn tick(&mut self, now: u64) {
         self.nat.tick(now);
         for i in 0..self.peers.len() {
             let mut out = Vec::new();
@@ -620,10 +620,11 @@ impl Node {
             self.open_signal();
         }
         self.signal_peers(now);
-        if self.relay.socket.is_some() && now - self.relay.last_heard > RELAY_SILENCE_MS {
-            return Err(Lost("the relay is silent".into()));
-        }
-        Ok(())
+    }
+
+    /// Whether the relay connection is dead without having been closed.
+    pub fn relay_silent(&self, now: u64) -> bool {
+        self.relay.socket.is_some() && now - self.relay.last_heard > RELAY_SILENCE_MS
     }
 }
 

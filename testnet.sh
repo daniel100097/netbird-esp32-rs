@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
-# A private NetBird network in Docker to test the client against: testnet.sh up|down|env
-# Server (nbt-server), an official client that uses the exit node (nbt-laptop) and a web server that
-# stands for the internet (nbt-web). State for the tests goes to $STATE, all of it is throwaway.
+# A private NetBird network in Docker to test the client against:
+#   testnet.sh up      server (nbt-server) and an official client (nbt-laptop)
+#   testnet.sh node    runs our client (nbt-node) and makes it the exit node
+#   testnet.sh down
+# nbt-web stands for the internet, only nbt-node can reach it. State goes to $STATE, all throwaway.
 set -euo pipefail
 version=0.85.2
 STATE=${STATE:-/tmp/nb-testnet}
@@ -15,7 +17,7 @@ json() { python3 -c "import sys,json; d=json.load(sys.stdin); print($1)"; }
 case ${1:-} in
   down)
     docker rm -fv $containers >/dev/null 2>&1 || true
-    docker network rm nbt >/dev/null 2>&1 || true
+    docker network rm nbt nbt-internet >/dev/null 2>&1 || true
     rm -rf "$STATE"
     ;;
   up)
@@ -69,6 +71,33 @@ C
     docker start nbt-laptop >/dev/null
     echo "test network is up, state in $STATE"
     ;;
+  node)
+    here=$(cd "$(dirname "$0")" && pwd)
+    (cd "$here/pc" && cargo +stable build --release --quiet --target x86_64-unknown-linux-musl)
+    cd "$STATE"
+    docker rm -f nbt-node >/dev/null 2>&1 || true
+    docker network create nbt-internet >/dev/null 2>&1 || true
+    docker network connect nbt-internet nbt-web 2>/dev/null || true
+    docker create -q --name nbt-node --network nbt --cap-add NET_ADMIN --device /dev/net/tun --sysctl net.ipv4.ip_forward=1 \
+      -e RUST_LOG="${RUST_LOG:-info,netbird_core=debug}" --entrypoint sh netbirdio/netbird:$version -c '
+        /exit-node-pc nb.test /state 10.99.0.2 /state/ca.der &
+        until ip link show wan0 >/dev/null 2>&1; do sleep 0.1; done
+        ip addr add 10.99.0.1/24 dev wan0
+        iptables -t nat -A POSTROUTING -s 10.99.0.2 -j MASQUERADE
+        wait' >/dev/null
+    mkdir -p state && cp ca.der setup-key state/
+    docker cp -q state nbt-node:/state
+    docker cp -q "$here/pc/target/x86_64-unknown-linux-musl/release/exit-node-pc" nbt-node:/exit-node-pc
+    docker network connect nbt-internet nbt-node
+    docker start nbt-node >/dev/null
+    for _ in $(seq 30); do docker cp -q nbt-node:/state/private-key state/ 2>/dev/null && break; sleep 0.2; done
+    ;;
+  exit-node) # NAME of the peer that becomes the exit node
+    peer=$(api GET peers | json "next(p['id'] for p in d if p['name'] == '$2')")
+    group=$(api GET groups | json "next(g['id'] for g in d if g['name'] == 'All')")
+    api GET routes | json "'\n'.join(r['id'] for r in d)" | while read -r id; do [ -z "$id" ] || api DELETE "routes/$id" >/dev/null; done
+    api POST routes "{\"description\":\"\",\"network_id\":\"exit\",\"network\":\"0.0.0.0/0\",\"peer\":\"$peer\",\"enabled\":true,\"masquerade\":true,\"metric\":9999,\"keep_route\":false,\"groups\":[\"$group\"]}"
+    ;;
   api) shift; api "$@" ;;
-  *) echo "usage: testnet.sh up|down|api METHOD PATH [JSON]" >&2; exit 1 ;;
+  *) echo "usage: testnet.sh up|node|exit-node NAME|down|api METHOD PATH [JSON]" >&2; exit 1 ;;
 esac

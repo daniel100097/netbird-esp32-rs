@@ -1,0 +1,14 @@
+[package]
+edition = "2024"
+name    = "netbird-net"
+version = "0.1.0"
+
+[dependencies]
+embassy-futures   = "0.1"
+embassy-sync      = "0.9"
+embassy-time      = "0.5"
+embedded-io-async = "0.7"
+embedded-tls      = { version = "0.19", default-features = false, features = ["p384", "rsa"] }
+log               = "0.4"
+netbird-core      = { path = "../core" }
+rand_core         = { version = "0.6", default-features = false }
