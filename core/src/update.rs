@@ -20,6 +20,7 @@ const HEADER: usize = SIGNED + 64;
 /// Keeps signatures for other purposes from being valid here.
 const CONTEXT: &[u8] = b"exit-node firmware update";
 
+const READ_REQUEST: u8 = 1;
 const WRITE_REQUEST: u8 = 2;
 const DATA: u8 = 3;
 const ACK: u8 = 4;
@@ -90,7 +91,10 @@ impl Updater {
                 self.transfer.take_if(|t| t.client == client);
                 None
             }
-            [0, 1, ..] => Some(error("this server only takes updates")),
+            // Reading any file tells which firmware runs.
+            [0, READ_REQUEST, ..] => {
+                Some([&[0, DATA, 0, 1], alloc::format!("build {}\n", self.build).as_bytes()].concat())
+            }
             _ => None,
         }
     }
@@ -335,7 +339,7 @@ mod tests {
         assert_eq!(updater.receive(1, other, hello).unwrap()[1], ERROR);
         assert!(updater.receive(1, other, &[0, DATA, 0, 1, 9]).is_none());
         assert_eq!(updater.receive(30_000, other, hello).unwrap()[1], ACK);
-        assert_eq!(updater.receive(0, ME, b"\0\x01fw\0octet\0").unwrap()[1], ERROR);
+        assert_eq!(updater.receive(0, ME, b"\0\x01status\0octet\0").unwrap(), b"\0\x03\0\x01build 100\n");
         assert!(updater.receive(0, ME, &[]).is_none());
     }
 }

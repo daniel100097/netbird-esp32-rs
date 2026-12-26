@@ -5,16 +5,23 @@
 //! - `!save`            stores the settings and restarts
 //! - `!forget`          deletes the identity, the device then registers as a new peer
 //! - `!status`          shows what is going on
+//! - `!portal`          opens the setup network, like holding the BOOT button for 3 seconds
+//! - `!password`        shows name and password of the setup network
 //! - `!crash [hang]`    tests that the device comes back by itself
 #![no_std]
 #![no_main]
 
 extern crate alloc;
 
+mod ota;
+mod portal;
 mod router;
 mod settings;
 
-use alloc::string::{String, ToString};
+use alloc::{
+    boxed::Box,
+    string::{String, ToString},
+};
 use core::cell::RefCell;
 
 use embassy_executor::Spawner;
@@ -34,6 +41,7 @@ use esp_hal::{
     Blocking,
     clock::CpuClock,
     flash::Flash,
+    gpio::{Input, InputConfig, Pull},
     rng::Rng as HardwareRng,
     rtc_cntl::{Rtc, RwdtStage},
     system::software_reset,
@@ -42,17 +50,21 @@ use esp_hal::{
 };
 use esp_println::println;
 use esp_radio::wifi::{
-    AuthenticationMethodConfig, Config as WifiConfig, Interface, WifiController, sta::StationConfig,
+    AuthenticationMethodConfig, Config as WifiConfig, ConnectionError, DisconnectReason, Interface, WifiController,
+    sta::StationConfig,
 };
 use netbird_core::{
     base64,
     node::{Config, Node},
+    update::Updater,
 };
 use netbird_net::{
     Kind, Shared,
     certificate::{Rng, Roots, set_time},
     now,
 };
+use ota::{SharedFlash, Slot};
+use portal::Reason;
 use router::{Link, Router};
 use settings::Settings;
 use static_cell::StaticCell;
@@ -69,7 +81,13 @@ const ROOTS: &Roots = &[include_bytes!(env!("TESTNET_CA"))];
 #[cfg(not(feature = "testnet"))]
 const ROOTS: &Roots = netbird_net::certificate::LETS_ENCRYPT;
 
-const NEEDED: [&str; 3] = ["wifi_ssid", "wifi_password", "host"];
+const NEEDED: [&str; 2] = ["wifi_ssid", "host"];
+/// The public half of the key that signs updates, see tools/exit-node.sh.
+const UPDATE_KEY: &[u8; 32] = include_bytes!("../../update-key.pub");
+/// An update has this long to connect to NetBird, or the old firmware comes back.
+const TRIAL_MS: u64 = 5 * 60 * 1000;
+/// Without Wi-Fi for this long the setup network opens.
+const OUTAGE_MS: u64 = 3 * 60 * 1000;
 
 /// Real randomness while the radio is on.
 fn random(out: &mut [u8]) {
@@ -90,41 +108,37 @@ async fn main(spawner: Spawner) -> ! {
     esp_alloc::heap_allocator!(size: 270 * 1024);
     esp_rtos::start(TimerGroup::new(p.TIMG0).timer0);
 
-    static CONSOLE: StaticCell<RefCell<Console>> = StaticCell::new();
-    let usb = UsbSerialJtag::new(p.USB_DEVICE, p.GPIO13, p.GPIO12, Default::default()).unwrap();
-    let mut flash = Flash::new(p.FLASH, Default::default()).unwrap();
-    let mut settings = Settings::load(&mut flash);
     println!(
-        "exit-node-fw {}, started by {:?}",
+        "exit-node-fw {}, build {}, started by {:?}",
         env!("CARGO_PKG_VERSION"),
+        env!("BUILD"),
         esp_hal::system::reset_reason()
     );
+    static FLASH: StaticCell<RefCell<Flash<'static, Blocking>>> = StaticCell::new();
+    let flash: SharedFlash = FLASH.init(Flash::new(p.FLASH, Default::default()).unwrap().into());
+    let mut trial = ota::begin(flash);
+    let mut settings = Settings::load(&mut flash.borrow_mut());
+    let usb = UsbSerialJtag::new(p.USB_DEVICE, p.GPIO13, p.GPIO12, Default::default()).unwrap();
 
-    if let Some(missing) = NEEDED.iter().find(|key| settings.get(key).is_none()) {
-        println!("setting {missing} is missing, waiting for !set and !save");
-        let mut console = Console {
-            usb,
-            flash,
-            settings,
-            line: String::new(),
-        };
-        loop {
-            console.poll(None);
-            Timer::after_millis(20).await;
-        }
+    // Restarts the chip if the main loop hangs.
+    let mut watchdog = Rtc::new(p.RTC_TIMER).rwdt;
+    watchdog.set_timeout(RwdtStage::Stage0, esp_hal::time::Duration::from_secs(30));
+    watchdog.enable();
+
+    let incomplete = NEEDED.iter().any(|key| settings.get(key).is_none());
+    if let Some(reason) = portal::requested().or(incomplete.then_some(Reason::NotSetUp)) {
+        portal::run(p.WIFI, Console::new(usb, flash, settings), watchdog, reason).await;
     }
 
     // The radio also feeds the random numbers, so it comes before the key.
     let mut wifi = WifiController::new(p.WIFI, Default::default()).unwrap();
+    let authentication = match settings.get("wifi_password") {
+        Some(password) => AuthenticationMethodConfig::Wpa2Personal(password.try_into().expect("wifi_password")),
+        None => AuthenticationMethodConfig::Open,
+    };
     let station = StationConfig::default()
         .with_ssid(settings.get("wifi_ssid").unwrap().try_into().expect("wifi_ssid"))
-        .with_authentication(AuthenticationMethodConfig::Wpa2Personal(
-            settings
-                .get("wifi_password")
-                .unwrap()
-                .try_into()
-                .expect("wifi_password"),
-        ));
+        .with_authentication(authentication);
     wifi.set_config(&WifiConfig::Station(station)).unwrap();
     let interface = Interface::station();
     let private_key = settings
@@ -135,9 +149,12 @@ async fn main(spawner: Spawner) -> ! {
         let mut key = [0; 32];
         random(&mut key);
         settings.set("private_key", &base64::encode(&key));
-        println!("new identity, saved: {}", settings.save(&mut flash));
+        println!("new identity, saved: {}", settings.save(&mut flash.borrow_mut()));
         key
     });
+    if portal::ensure_password(&mut settings) {
+        settings.save(&mut flash.borrow_mut());
+    }
 
     let text = |key: &str| settings.get(key).map(ToString::to_string);
     #[cfg_attr(not(feature = "testnet"), allow(unused_mut))]
@@ -158,15 +175,9 @@ async fn main(spawner: Spawner) -> ! {
     let shared: &'static Shared = SHARED.init(Shared::new(Node::new(config, random)));
     let link: &'static Link = LINK.init(Link::default());
     println!("public key {}", shared.node.borrow().public_key());
-    let console = CONSOLE.init(
-        Console {
-            usb,
-            flash,
-            settings,
-            line: String::new(),
-        }
-        .into(),
-    );
+    let updater = Updater::new(UPDATE_KEY, env!("BUILD").parse().unwrap_or(0), Box::new(Slot::new(flash)));
+    shared.node.borrow_mut().updater = updater;
+    let button = Input::new(p.GPIO9, InputConfig::default().with_pull(Pull::Up));
 
     // Some networks have a second DHCP server that refuses what the first one has granted.
     let mut dhcp = embassy_net::DhcpConfig::default();
@@ -186,12 +197,7 @@ async fn main(spawner: Spawner) -> ! {
     );
     spawner.spawn(network(runner).unwrap());
     spawner.spawn(stay_connected(wifi).unwrap());
-    spawner.spawn(serve_console(console, shared).unwrap());
-
-    // Restarts the chip if the main loop hangs.
-    let mut watchdog = Rtc::new(p.RTC_TIMER).rwdt;
-    watchdog.set_timeout(RwdtStage::Stage0, esp_hal::time::Duration::from_secs(30));
-    watchdog.enable();
+    spawner.spawn(serve_console(Console::new(usb, flash, settings), button, shared).unwrap());
 
     // Without the time no certificate is valid.
     let start = async {
@@ -221,6 +227,19 @@ async fn main(spawner: Spawner) -> ! {
         loop {
             shared.with(|node| node.tick(now()));
             watchdog.feed();
+            let (status, updated) = {
+                let node = shared.node.borrow();
+                (node.status(now()), node.updater.as_ref().is_some_and(Updater::is_done))
+            };
+            if trial && status.synced && status.relay {
+                ota::confirm(flash);
+                trial = false;
+            }
+            if updated || trial && now() > TRIAL_MS {
+                println!("restarting for {}", if updated { "the update" } else { "the old firmware" });
+                Timer::after_secs(2).await; // let the last answer out
+                software_reset();
+            }
             Timer::after_secs(1).await;
         }
     };
@@ -267,14 +286,36 @@ async fn network(mut runner: Runner<'static, Router>) {
 
 #[embassy_executor::task]
 async fn stay_connected(mut wifi: WifiController<'static>) {
+    let (mut worked, mut refused, mut lost) = (false, 0, now());
     loop {
-        match wifi.connect_async().await {
-            Ok(info) => {
+        match with_timeout(Duration::from_secs(30), wifi.connect_async()).await {
+            Ok(Ok(info)) => {
                 println!("Wi-Fi connected on channel {}", info.channel);
+                worked = true;
                 let reason = wifi.wait_for_disconnect_async().await;
                 println!("Wi-Fi lost: {:?}", reason.map(|r| r.reason));
+                lost = now();
             }
-            Err(e) => println!("Wi-Fi: {e:?}"),
+            Ok(Err(ConnectionError::Failed(info))) => {
+                println!("Wi-Fi failed: {:?}", info.reason);
+                refused += u32::from(matches!(
+                    info.reason,
+                    DisconnectReason::AuthenticationFailed
+                        | DisconnectReason::AuthenticationExpired
+                        | DisconnectReason::FourWayHandshakeTimeout
+                        | DisconnectReason::HandshakeTimeout
+                        | DisconnectReason::MicFailure
+                ));
+            }
+            Ok(Err(e)) => println!("Wi-Fi: {e:?}"),
+            Err(_) => println!("Wi-Fi: no answer"),
+        }
+        // A password that worked before is not wrong, then it is just a bad moment.
+        if !worked && refused >= 5 {
+            portal::open(Reason::Refused);
+        }
+        if now() - lost > OUTAGE_MS {
+            portal::open(Reason::Unreachable);
         }
         Timer::after_secs(3).await;
     }
@@ -382,16 +423,21 @@ async fn set_clock(stack: Stack<'static>, shared: &Shared) -> bool {
 }
 
 #[embassy_executor::task]
-async fn serve_console(console: &'static RefCell<Console>, shared: &'static Shared) {
-    let mut last = None;
+async fn serve_console(mut console: Console, button: Input<'static>, shared: &'static Shared) {
+    let (mut last, mut released) = (None, now());
     loop {
-        console.borrow_mut().poll(Some(shared));
+        console.poll(Some(shared));
         let mut status = shared.node.borrow().status(now());
         // Traffic alone is no news.
         (status.sent, status.received, status.refused, status.connections) = (0, 0, 0, 0);
         if last.as_ref() != Some(&status) {
             show_status(shared);
             last = Some(status);
+        }
+        if button.is_high() {
+            released = now();
+        } else if now() - released > 3000 {
+            portal::open(Reason::Asked);
         }
         Timer::after_millis(50).await;
     }
@@ -422,12 +468,25 @@ fn show_status(shared: &Shared) {
 
 struct Console {
     usb: UsbSerialJtag<'static, Blocking>,
-    flash: Flash<'static, Blocking>,
+    flash: SharedFlash,
     settings: Settings,
     line: String,
 }
 
 impl Console {
+    fn new(usb: UsbSerialJtag<'static, Blocking>, flash: SharedFlash, settings: Settings) -> Self {
+        Self { usb, flash, settings, line: String::new() }
+    }
+
+    fn show_portal(&self) {
+        println!("{}", portal::describe(&self.settings));
+    }
+
+    /// Saves the settings.
+    fn store(&self) -> bool {
+        self.settings.save(&mut self.flash.borrow_mut())
+    }
+
     fn poll(&mut self, shared: Option<&Shared>) {
         let mut byte = [0];
         while matches!(self.usb.read_buffered(&mut byte), Ok(1)) {
@@ -451,6 +510,8 @@ impl Console {
                 println!("set {key}");
             }
             (Some("!save"), ..) => self.save(),
+            (Some("!portal"), ..) => portal::open(Reason::Asked),
+            (Some("!password"), ..) => self.show_portal(),
             (Some("!forget"), ..) => {
                 self.settings.set("private_key", "");
                 self.save();
@@ -461,14 +522,14 @@ impl Console {
             (Some("!crash"), ..) => panic!("as you wish"),
             (Some("!status"), ..) => match shared {
                 Some(shared) => show_status(shared),
-                None => println!("status: waiting for settings"),
+                None => println!("status: setup network is open"),
             },
             _ => {}
         }
     }
 
     fn save(&mut self) {
-        println!("saved: {}", self.settings.save(&mut self.flash));
+        println!("saved: {}", self.store());
         software_reset();
     }
 }
