@@ -11,5 +11,5 @@ env_logger           = "0.11"
 getrandom            = "0.3"
 netbird-core         = { path = "../core" }
 netbird-net          = { path = "../net" }
-tokio                = { version = "1", features = ["io-util", "net", "rt", "macros", "time"] }
+tokio                = { version = "1", features = ["io-util", "macros", "net", "rt", "time"] }
 tokio-tun            = "1"

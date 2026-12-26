@@ -3,12 +3,20 @@
 //!
 //!     exit-node-pc HOST STATE-DIR WAN-ADDRESS [CA.der]
 //!
-//! STATE-DIR holds `setup-key` and gets `private-key`.
+//! STATE-DIR holds `setup-key` and gets `private-key`. With `update-key` in it, the public half of a
+//! signing key, the node takes updates and stores them there.
 
-use std::{fs, path::Path, time::Duration};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use embedded_io_adapters::tokio_1::FromTokio;
-use netbird_core::node::{Config, Node};
+use netbird_core::{
+    node::{Config, Node},
+    update::{Storage, Updater},
+};
 use netbird_net::{
     Kind, Shared,
     certificate::{LETS_ENCRYPT, Rng, Roots, set_time},
@@ -25,6 +33,25 @@ fn unix_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as u64
+}
+
+/// Stores an update as a file.
+struct Files(PathBuf);
+
+impl Storage for Files {
+    fn begin(&mut self, _len: usize) -> bool {
+        fs::write(self.0.join("update.part"), []).is_ok()
+    }
+
+    fn write(&mut self, _offset: usize, data: &[u8]) -> bool {
+        use std::io::Write;
+        let file = fs::File::options().append(true).open(self.0.join("update.part"));
+        file.and_then(|mut f| f.write_all(data)).is_ok()
+    }
+
+    fn activate(&mut self) -> bool {
+        fs::rename(self.0.join("update.part"), self.0.join("update")).is_ok()
+    }
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -61,7 +88,10 @@ async fn main() {
         private_key,
     };
     let shared = Shared::new(Node::new(config, random));
+    let update_key = fs::read(state.join("update-key")).ok().and_then(|k| k.try_into().ok());
+    let updater = update_key.and_then(|key| Updater::new(&key, 100, Box::new(Files(state.into()))));
     shared.with(|node| {
+        node.updater = updater;
         node.set_clock(now(), unix_ms());
         node.wan = Some(wan.octets());
     });
