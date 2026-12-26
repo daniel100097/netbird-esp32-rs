@@ -23,6 +23,7 @@ use crate::{
     ip::{self, ICMP, Ip, Prefix, Rule, TCP, UDP},
     nat::Nat,
     proto::{Fields, find, put_bytes, put_number},
+    update::{self, Updater},
     wg::{Key, Keys, Tunnel},
     ws,
 };
@@ -147,6 +148,8 @@ pub struct Node {
     relay_out: Vec<u8>,
     pub wan_out: VecDeque<Vec<u8>>,
     status: Status,
+    /// Takes firmware updates from peers, if there is one.
+    pub updater: Option<Updater>,
 }
 
 impl Node {
@@ -168,6 +171,7 @@ impl Node {
             relay_out: Vec::with_capacity(RELAY_BUFFER),
             wan_out: VecDeque::new(),
             status: Status::default(),
+            updater: None,
         }
     }
 
@@ -601,18 +605,8 @@ impl Node {
         let Some(own) = self.status.address else { return };
         let genuine = self.peers[i].allowed.iter().any(|a| a.contains(source));
         if genuine && destination == own.ip {
-            // This node itself only answers pings.
-            if packet[9] == ICMP
-                && packet.len() > header
-                && packet[header] == 8
-                && ip::allowed(&self.peer_rules, &packet)
-            {
-                packet[12..16].copy_from_slice(&destination);
-                packet[16..20].copy_from_slice(&source);
-                packet[header] = 0;
-                let checksum = ip::fold(u32::from(ip::port(&packet, header + 2)) + 0x0800);
-                packet[header + 2..header + 4].copy_from_slice(&checksum.to_be_bytes());
-                self.to_peer(now, i, &packet);
+            if ip::allowed(&self.peer_rules, &packet) && !ip::is_fragment(&packet) {
+                self.local(now, i, header, packet);
             }
             return;
         }
@@ -628,6 +622,30 @@ impl Node {
                 }
             }
             _ => self.status.refused += 1,
+        }
+    }
+
+    /// A packet for this node itself: it answers pings and takes updates.
+    fn local(&mut self, now: u64, i: usize, header: usize, mut packet: Vec<u8>) {
+        let (source, own) = (ip::source(&packet), ip::destination(&packet));
+        let Some((_, body)) = packet.split_at_checked(header + 8) else { return };
+        match packet[9] {
+            ICMP if packet[header] == 8 => {
+                packet[12..16].copy_from_slice(&own);
+                packet[16..20].copy_from_slice(&source);
+                packet[header] = 0;
+                let checksum = ip::fold(u32::from(ip::port(&packet, header + 2)) + 0x0800);
+                packet[header + 2..header + 4].copy_from_slice(&checksum.to_be_bytes());
+                self.to_peer(now, i, &packet);
+            }
+            UDP if ip::port(&packet, header + 2) == update::PORT => {
+                let client = (source, ip::port(&packet, header));
+                let answer = self.updater.as_mut().and_then(|u| u.receive(now, client, body));
+                if let Some(answer) = answer {
+                    self.to_peer(now, i, &ip::udp((own, update::PORT), client, &answer));
+                }
+            }
+            _ => {}
         }
     }
 

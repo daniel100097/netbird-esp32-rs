@@ -48,6 +48,28 @@ pub fn port(packet: &[u8], at: usize) -> u16 {
         .map_or(0, |b| u16::from_be_bytes([b[0], b[1]]))
 }
 
+/// Builds a UDP packet.
+pub fn udp(from: (Ip, u16), to: (Ip, u16), data: &[u8]) -> Vec<u8> {
+    let len = (8 + data.len()) as u16;
+    let mut packet = Vec::with_capacity(28 + data.len());
+    packet.extend([0x45, 0]);
+    packet.extend((20 + len).to_be_bytes());
+    packet.extend([0, 0, 0x40, 0, 64, UDP, 0, 0]);
+    packet.extend(from.0);
+    packet.extend(to.0);
+    let checksum = !fold(sum(&packet, 0));
+    packet[10..12].copy_from_slice(&checksum.to_be_bytes());
+    for number in [from.1, to.1, len, 0] {
+        packet.extend(number.to_be_bytes());
+    }
+    packet.extend_from_slice(data);
+    let checksum = !fold(sum(&packet[12..], u32::from(UDP) + u32::from(len)));
+    // Zero would mean "no checksum".
+    let checksum = if checksum == 0 { 0xFFFF } else { checksum };
+    packet[26..28].copy_from_slice(&checksum.to_be_bytes());
+    packet
+}
+
 /// The answer "no route" to an IPv6 packet, so that programs switch to IPv4 right away.
 pub fn refuse_ipv6(packet: &[u8]) -> Option<Vec<u8>> {
     const ICMPV6: u8 = 58;
@@ -184,6 +206,16 @@ pub mod tests {
             sum(&p[12..20], u32::from(p[9]) + p.len() as u32 - 20)
         };
         fold(sum(&p[..20], 0)) == 0xFFFF && fold(sum(&p[20..], pseudo)) == 0xFFFF
+    }
+
+    #[test]
+    fn udp_like_the_other_builder() {
+        let (from, to) = ([100, 64, 0, 1], [100, 64, 0, 2]);
+        for data in [&b""[..], b"odd", b"even"] {
+            let packet = udp((from, 69), (to, 5000), data);
+            assert!(checksums_ok(&packet));
+            assert_eq!(packet[20..], build(UDP, from, to, (69, 5000), data)[20..]);
+        }
     }
 
     #[test]

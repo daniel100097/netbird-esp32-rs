@@ -14,5 +14,6 @@ pub mod nat;
 pub mod node;
 pub mod portal;
 pub mod proto;
+pub mod update;
 pub mod wg;
 pub mod ws;

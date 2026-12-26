@@ -7,6 +7,7 @@ version = "0.1.0"
 blake2           = { version = "0.10", default-features = false }
 chacha20poly1305 = { version = "0.10", default-features = false }
 crypto_box       = { version = "0.9.1", default-features = false, features = ["salsa20"] }
+ed25519-dalek    = { version = "2.2", default-features = false }
 hmac             = { version = "0.12", default-features = false }
 log              = "0.4"
 sha1             = { version = "0.10", default-features = false }
