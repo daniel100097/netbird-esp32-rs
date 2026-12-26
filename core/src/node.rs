@@ -585,16 +585,16 @@ impl Node {
         let packet = self.peers[i].tunnel.receive(&self.keys, now, message, &mut out);
         self.relay_send(id, out);
         if let Some(packet) = packet {
-            self.from_peer(now, i, packet);
+            self.handle_packet(now, i, packet);
         }
     }
 
     // ---- Packets ----
 
-    fn from_peer(&mut self, now: u64, i: usize, mut packet: Vec<u8>) {
+    fn handle_packet(&mut self, now: u64, i: usize, mut packet: Vec<u8>) {
         if packet[0] >> 4 == 6 {
             if let Some(answer) = ip::refuse_ipv6(&packet) {
-                self.to_peer(now, i, &answer);
+                self.send_packet(now, i, &answer);
             }
             return;
         }
@@ -628,7 +628,9 @@ impl Node {
     /// A packet for this node itself: it answers pings and takes updates.
     fn local(&mut self, now: u64, i: usize, header: usize, mut packet: Vec<u8>) {
         let (source, own) = (ip::source(&packet), ip::destination(&packet));
-        let Some((_, body)) = packet.split_at_checked(header + 8) else { return };
+        let Some((_, body)) = packet.split_at_checked(header + 8) else {
+            return;
+        };
         match packet[9] {
             ICMP if packet[header] == 8 => {
                 packet[12..16].copy_from_slice(&own);
@@ -636,20 +638,20 @@ impl Node {
                 packet[header] = 0;
                 let checksum = ip::fold(u32::from(ip::port(&packet, header + 2)) + 0x0800);
                 packet[header + 2..header + 4].copy_from_slice(&checksum.to_be_bytes());
-                self.to_peer(now, i, &packet);
+                self.send_packet(now, i, &packet);
             }
             UDP if ip::port(&packet, header + 2) == update::PORT => {
                 let client = (source, ip::port(&packet, header));
                 let answer = self.updater.as_mut().and_then(|u| u.receive(now, client, body));
                 if let Some(answer) = answer {
-                    self.to_peer(now, i, &ip::udp((own, update::PORT), client, &answer));
+                    self.send_packet(now, i, &ip::udp((own, update::PORT), client, &answer));
                 }
             }
             _ => {}
         }
     }
 
-    fn to_peer(&mut self, now: u64, i: usize, packet: &[u8]) {
+    fn send_packet(&mut self, now: u64, i: usize, packet: &[u8]) {
         let mut out = Vec::new();
         let peer = &mut self.peers[i];
         peer.tunnel
@@ -683,7 +685,7 @@ impl Node {
         let to = |p: &Peer| p.allowed.iter().any(|a| a.bits == 32 && a.contains(inside));
         if let Some(i) = self.peers.iter().position(to) {
             self.status.received += packet.len() as u64;
-            self.to_peer(now, i, packet);
+            self.send_packet(now, i, packet);
         }
         true
     }

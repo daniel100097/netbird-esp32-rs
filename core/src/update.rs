@@ -74,7 +74,13 @@ impl Updater {
     /// `None` if this is not a valid public key.
     pub fn new(key: &[u8; 32], build: u32, storage: Box<dyn Storage>) -> Option<Self> {
         let key = VerifyingKey::from_bytes(key).ok()?;
-        Some(Self { key, build, storage, transfer: None, done: false })
+        Some(Self {
+            key,
+            build,
+            storage,
+            transfer: None,
+            done: false,
+        })
     }
 
     /// Whether a new firmware is ready to be started.
@@ -92,9 +98,13 @@ impl Updater {
                 None
             }
             // Reading any file tells which firmware runs.
-            [0, READ_REQUEST, ..] => {
-                Some([&[0, DATA, 0, 1], alloc::format!("build {}\n", self.build).as_bytes()].concat())
-            }
+            [0, READ_REQUEST, ..] => Some(
+                [
+                    &[0, DATA, 0, 1],
+                    alloc::format!("build {}\n", self.build).as_bytes(),
+                ]
+                .concat(),
+            ),
             _ => None,
         }
     }
@@ -109,7 +119,9 @@ impl Updater {
         let mut block_size = 512;
         let mut answer = Vec::from([0, ACK, 0, 0]);
         while let (Some(name), Some(value)) = (words.next(), words.next()) {
-            let value = core::str::from_utf8(value).ok().and_then(|v| v.parse::<usize>().ok());
+            let value = core::str::from_utf8(value)
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok());
             if name.eq_ignore_ascii_case(b"blksize")
                 && let Some(value) = value.filter(|&v| v >= 8)
             {
@@ -120,8 +132,14 @@ impl Updater {
             }
         }
         info!("update from {}", core::net::Ipv4Addr::from(client.0));
-        self.transfer =
-            Some(Transfer { client, block: 0, block_size, heard: now, waiting: Vec::new(), image: None });
+        self.transfer = Some(Transfer {
+            client,
+            block: 0,
+            block_size,
+            heard: now,
+            waiting: Vec::new(),
+            image: None,
+        });
         answer
     }
 
@@ -190,7 +208,11 @@ impl Updater {
         if image.stored != image.len || hash != image.hash {
             return Err("damaged on the way");
         }
-        if self.storage.activate() { Ok(()) } else { Err("cannot activate the update") }
+        if self.storage.activate() {
+            Ok(())
+        } else {
+            Err("cannot activate the update")
+        }
     }
 }
 
@@ -200,12 +222,18 @@ fn check(header: &[u8; HEADER], key: &VerifyingKey, build: u32) -> Result<Image,
         return Err("not an update file");
     }
     let signature = Signature::from_slice(signature).map_err(|_| "bad signature")?;
-    key.verify_strict(&[CONTEXT, signed].concat(), &signature).map_err(|_| "bad signature")?;
+    key.verify_strict(&[CONTEXT, signed].concat(), &signature)
+        .map_err(|_| "bad signature")?;
     let number = |at: usize| u32::from_le_bytes(signed[at..at + 4].try_into().unwrap());
     if number(4) < build {
         return Err("older than the running firmware");
     }
-    Ok(Image { len: number(8) as usize, hash: signed[12..].try_into().unwrap(), hasher: Sha256::new(), stored: 0 })
+    Ok(Image {
+        len: number(8) as usize,
+        hash: signed[12..].try_into().unwrap(),
+        hasher: Sha256::new(),
+        stored: 0,
+    })
 }
 
 fn error(text: &str) -> Vec<u8> {
@@ -262,9 +290,15 @@ mod tests {
 
     /// Sends a file, every block twice. Returns the error message, if any.
     fn send(updater: &mut Updater, file: &[u8]) -> Option<String> {
-        let hello = updater.receive(0, ME, b"\0\x02fw\0octet\0blksize\01024\0tsize\01\0").unwrap();
+        let hello = updater
+            .receive(0, ME, b"\0\x02fw\0octet\0blksize\01024\0tsize\01\0")
+            .unwrap();
         assert_eq!(hello, b"\0\x06blksize\01024\0");
-        for (i, block) in file.chunks(1024).chain((file.len() % 1024 == 0).then_some(&[][..])).enumerate() {
+        for (i, block) in file
+            .chunks(1024)
+            .chain((file.len() % 1024 == 0).then_some(&[][..]))
+            .enumerate()
+        {
             let number = (i as u16 + 1).to_be_bytes();
             let message = [&[0, DATA], &number[..], block].concat();
             let answer = updater.receive(0, ME, &message).unwrap();
@@ -281,7 +315,10 @@ mod tests {
 
     fn updater() -> (Updater, Memory) {
         let memory = Memory::default();
-        (Updater::new(&public_key(&KEY), 100, Box::new(memory.clone())).unwrap(), memory)
+        (
+            Updater::new(&public_key(&KEY), 100, Box::new(memory.clone())).unwrap(),
+            memory,
+        )
     }
 
     #[test]
@@ -339,7 +376,10 @@ mod tests {
         assert_eq!(updater.receive(1, other, hello).unwrap()[1], ERROR);
         assert!(updater.receive(1, other, &[0, DATA, 0, 1, 9]).is_none());
         assert_eq!(updater.receive(30_000, other, hello).unwrap()[1], ACK);
-        assert_eq!(updater.receive(0, ME, b"\0\x01status\0octet\0").unwrap(), b"\0\x03\0\x01build 100\n");
+        assert_eq!(
+            updater.receive(0, ME, b"\0\x01status\0octet\0").unwrap(),
+            b"\0\x03\0\x01build 100\n"
+        );
         assert!(updater.receive(0, ME, &[]).is_none());
     }
 }

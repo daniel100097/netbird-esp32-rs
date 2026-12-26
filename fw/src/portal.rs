@@ -72,7 +72,12 @@ pub fn requested() -> Option<Reason> {
 
 /// Name of the setup network.
 pub fn ssid(settings: &Settings) -> String {
-    let mut name: String = settings.get("name").unwrap_or("exit-node").chars().filter(char::is_ascii).collect();
+    let mut name: String = settings
+        .get("name")
+        .unwrap_or("exit-node")
+        .chars()
+        .filter(char::is_ascii)
+        .collect();
     name.truncate(26);
     name + "-setup"
 }
@@ -87,26 +92,38 @@ pub fn ensure_password(settings: &mut Settings) -> bool {
     const LETTERS: &[u8; 32] = b"abcdefghijkmnpqrstuvwxyz23456789";
     let mut bytes = [0; 10];
     random(&mut bytes);
-    let password: String = bytes.iter().map(|b| char::from(LETTERS[usize::from(b % 32)])).collect();
+    let password: String = bytes
+        .iter()
+        .map(|b| char::from(LETTERS[usize::from(b % 32)]))
+        .collect();
     settings.set("portal_password", &password);
     true
 }
 
 pub async fn run(wifi: WIFI<'static>, mut console: Console, mut watchdog: Rwdt, reason: Reason) -> ! {
     let mut wifi = WifiController::new(wifi, Default::default()).unwrap();
-    wifi.set_config(&WifiConfig::Station(StationConfig::default())).unwrap();
+    wifi.set_config(&WifiConfig::Station(StationConfig::default()))
+        .unwrap();
     let networks = scan(&mut wifi).await;
     watchdog.feed();
     if ensure_password(&mut console.settings) {
         console.store();
     }
-    let password = console.settings.get("portal_password").unwrap_or("").try_into().unwrap();
+    let password = console
+        .settings
+        .get("portal_password")
+        .unwrap_or("")
+        .try_into()
+        .unwrap();
     let ssid = ssid(&console.settings);
     let access_point = AccessPointConfig::default()
         .with_ssid(ssid.as_str().try_into().unwrap())
         .with_authentication(AuthenticationMethodConfig::Wpa2Personal(password));
     wifi.set_config(&WifiConfig::AccessPoint(access_point)).unwrap();
-    println!("setup network \"{ssid}\" is open, {} networks around", networks.len());
+    println!(
+        "setup network \"{ssid}\" is open, {} networks around",
+        networks.len()
+    );
     console.show_portal();
 
     let own = Ipv4Address::from(portal::ADDRESS);
@@ -147,12 +164,23 @@ pub async fn run(wifi: WIFI<'static>, mut console: Console, mut watchdog: Rwdt, 
     let http = || serve_http(stack, &page, &console, &visited);
     // Phones open several connections at once.
     let pages = join3(http(), http(), http());
-    join5(runner.run(), house_keeping, pages, serve_dhcp(stack, &visited), serve_dns(stack)).await;
+    join5(
+        runner.run(),
+        house_keeping,
+        pages,
+        serve_dhcp(stack, &visited),
+        serve_dns(stack),
+    )
+    .await;
     unreachable!()
 }
 
 async fn scan(wifi: &mut WifiController<'static>) -> Vec<Network> {
-    let found = with_timeout(Duration::from_secs(10), wifi.scan_async(&ScanConfig::default().with_max(40))).await;
+    let found = with_timeout(
+        Duration::from_secs(10),
+        wifi.scan_async(&ScanConfig::default().with_max(40)),
+    )
+    .await;
     let mut networks: Vec<Network> = Vec::new();
     let mut found = found.ok().and_then(Result::ok).unwrap_or_default();
     found.sort_by_key(|n| core::cmp::Reverse(n.signal_strength));
@@ -160,7 +188,11 @@ async fn scan(wifi: &mut WifiController<'static>) -> Vec<Network> {
         let ssid = n.ssid.as_str();
         if !ssid.is_empty() && networks.len() < 15 && networks.iter().all(|known| known.ssid != ssid) {
             let open = n.auth_method == Some(AuthenticationMethod::None);
-            networks.push(Network { ssid: ssid.into(), signal: n.signal_strength, open });
+            networks.push(Network {
+                ssid: ssid.into(),
+                signal: n.signal_strength,
+                open,
+            });
         }
     }
     networks
@@ -171,7 +203,11 @@ async fn serve_http(stack: Stack<'static>, page: &Page, console: &RefCell<Consol
     loop {
         let mut socket = TcpSocket::new(stack, &mut rx, &mut tx);
         socket.set_timeout(Some(Duration::from_secs(10)));
-        if socket.accept(IpListenEndpoint { addr: None, port: 80 }).await.is_err() {
+        if socket
+            .accept(IpListenEndpoint { addr: None, port: 80 })
+            .await
+            .is_err()
+        {
             continue;
         }
         visited.set(now());
@@ -218,20 +254,33 @@ async fn serve_dhcp(stack: Stack<'static>, visited: &Cell<u64>) {
 }
 
 async fn serve_dns(stack: Stack<'static>) {
-    serve_udp(stack, 53, |query| portal::dns(query).map(|answer| (answer, false))).await;
+    serve_udp(stack, 53, |query| {
+        portal::dns(query).map(|answer| (answer, false))
+    })
+    .await;
 }
 
 /// Answers every packet with the result of `answer`, on request as a DHCP broadcast.
-async fn serve_udp(stack: Stack<'static>, port: u16, mut answer: impl FnMut(&[u8]) -> Option<(Vec<u8>, bool)>) {
+async fn serve_udp(
+    stack: Stack<'static>,
+    port: u16,
+    mut answer: impl FnMut(&[u8]) -> Option<(Vec<u8>, bool)>,
+) {
     let (mut rx_meta, mut tx_meta) = ([PacketMetadata::EMPTY; 4], [PacketMetadata::EMPTY; 4]);
     let (mut rx, mut tx) = (alloc::vec![0; 1536], alloc::vec![0; 1536]);
     let mut socket = UdpSocket::new(stack, &mut rx_meta, &mut rx, &mut tx_meta, &mut tx);
     socket.bind(port).unwrap();
     let mut buffer = alloc::vec![0; 768];
     loop {
-        let Ok((len, from)) = socket.recv_from(&mut buffer).await else { continue };
+        let Ok((len, from)) = socket.recv_from(&mut buffer).await else {
+            continue;
+        };
         if let Some((answer, broadcast)) = answer(&buffer[..len]) {
-            let to = if broadcast { (Ipv4Address::BROADCAST, 68).into() } else { from.endpoint };
+            let to = if broadcast {
+                (Ipv4Address::BROADCAST, 68).into()
+            } else {
+                from.endpoint
+            };
             let _ = socket.send_to(&answer, to).await;
         }
     }
@@ -240,5 +289,8 @@ async fn serve_udp(stack: Stack<'static>, port: u16, mut answer: impl FnMut(&[u8
 /// How to join the setup network, for the console.
 pub fn describe(settings: &Settings) -> String {
     let password = settings.get("portal_password").unwrap_or("not made yet");
-    format!("setup network: \"{}\", password: {password}, page: http://192.168.4.1/", ssid(settings))
+    format!(
+        "setup network: \"{}\", password: {password}, page: http://192.168.4.1/",
+        ssid(settings)
+    )
 }

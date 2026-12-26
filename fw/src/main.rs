@@ -50,8 +50,8 @@ use esp_hal::{
 };
 use esp_println::println;
 use esp_radio::wifi::{
-    AuthenticationMethodConfig, Config as WifiConfig, ConnectionError, DisconnectReason, Interface, WifiController,
-    sta::StationConfig,
+    AuthenticationMethodConfig, Config as WifiConfig, ConnectionError, DisconnectReason, Interface,
+    WifiController, sta::StationConfig,
 };
 use netbird_core::{
     base64,
@@ -133,7 +133,9 @@ async fn main(spawner: Spawner) -> ! {
     // The radio also feeds the random numbers, so it comes before the key.
     let mut wifi = WifiController::new(p.WIFI, Default::default()).unwrap();
     let authentication = match settings.get("wifi_password") {
-        Some(password) => AuthenticationMethodConfig::Wpa2Personal(password.try_into().expect("wifi_password")),
+        Some(password) => {
+            AuthenticationMethodConfig::Wpa2Personal(password.try_into().expect("wifi_password"))
+        }
         None => AuthenticationMethodConfig::Open,
     };
     let station = StationConfig::default()
@@ -175,7 +177,11 @@ async fn main(spawner: Spawner) -> ! {
     let shared: &'static Shared = SHARED.init(Shared::new(Node::new(config, random)));
     let link: &'static Link = LINK.init(Link::default());
     println!("public key {}", shared.node.borrow().public_key());
-    let updater = Updater::new(UPDATE_KEY, env!("BUILD").parse().unwrap_or(0), Box::new(Slot::new(flash)));
+    let updater = Updater::new(
+        UPDATE_KEY,
+        env!("BUILD").parse().unwrap_or(0),
+        Box::new(Slot::new(flash)),
+    );
     shared.node.borrow_mut().updater = updater;
     let button = Input::new(p.GPIO9, InputConfig::default().with_pull(Pull::Up));
 
@@ -229,14 +235,20 @@ async fn main(spawner: Spawner) -> ! {
             watchdog.feed();
             let (status, updated) = {
                 let node = shared.node.borrow();
-                (node.status(now()), node.updater.as_ref().is_some_and(Updater::is_done))
+                (
+                    node.status(now()),
+                    node.updater.as_ref().is_some_and(Updater::is_done),
+                )
             };
             if trial && status.synced && status.relay {
                 ota::confirm(flash);
                 trial = false;
             }
             if updated || trial && now() > TRIAL_MS {
-                println!("restarting for {}", if updated { "the update" } else { "the old firmware" });
+                println!(
+                    "restarting for {}",
+                    if updated { "the update" } else { "the old firmware" }
+                );
                 Timer::after_secs(2).await; // let the last answer out
                 software_reset();
             }
@@ -416,7 +428,7 @@ async fn set_clock(stack: Stack<'static>, shared: &Shared) -> bool {
     let Some(seconds) = part(40).checked_sub(EPOCH) else {
         return false;
     };
-    let unix_ms = seconds * 1000 + (part(44) * 1000 >> 32);
+    let unix_ms = seconds * 1000 + ((part(44) * 1000) >> 32);
     set_time(seconds as u32);
     shared.with(|node| node.set_clock(now(), unix_ms));
     true
@@ -475,7 +487,12 @@ struct Console {
 
 impl Console {
     fn new(usb: UsbSerialJtag<'static, Blocking>, flash: SharedFlash, settings: Settings) -> Self {
-        Self { usb, flash, settings, line: String::new() }
+        Self {
+            usb,
+            flash,
+            settings,
+            line: String::new(),
+        }
     }
 
     fn show_portal(&self) {

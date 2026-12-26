@@ -29,7 +29,9 @@ fn with_updater<T>(
 fn slot(flash: SharedFlash, slot: AppPartitionSubType) -> Result<(u32, u32), Error> {
     let mut buffer = alloc::boxed::Box::new([0; PARTITION_TABLE_MAX_LEN]);
     let table = read_partition_table(&mut flash.borrow_mut(), &mut buffer[..])?;
-    let entry = table.find_partition(PartitionType::App(slot))?.ok_or(Error::Invalid)?;
+    let entry = table
+        .find_partition(PartitionType::App(slot))?
+        .ok_or(Error::Invalid)?;
     Ok((entry.offset(), entry.len()))
 }
 
@@ -78,7 +80,9 @@ impl Slot {
 impl Storage for Slot {
     fn begin(&mut self, len: usize) -> bool {
         let next = with_updater(self.flash, |u| u.next_partition().map(|(_, slot)| slot));
-        let Ok((offset, size)) = next.and_then(|next| slot(self.flash, next)) else { return false };
+        let Ok((offset, size)) = next.and_then(|next| slot(self.flash, next)) else {
+            return false;
+        };
         self.offset = offset;
         len <= size as usize
     }
@@ -87,13 +91,17 @@ impl Storage for Slot {
         let at = self.offset + offset as u32;
         let mut bytes = data.to_vec();
         bytes.resize(data.len().next_multiple_of(4), 0xFF);
-        let words: Vec<u32> = bytes.as_chunks::<4>().0.iter().map(|w| u32::from_le_bytes(*w)).collect();
+        let words: Vec<u32> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|w| u32::from_le_bytes(*w))
+            .collect();
         let mut check = alloc::vec![0; words.len()];
         let mut flash = self.flash.borrow_mut();
         // SAFETY: this slot does not hold the running firmware, `next_partition` makes sure of that.
-        let written = unsafe {
-            flash.erase(at, at + SECTOR as u32).is_ok() && flash.write(at, &words).is_ok()
-        };
+        let written =
+            unsafe { flash.erase(at, at + SECTOR as u32).is_ok() && flash.write(at, &words).is_ok() };
         written && flash.read(at, &mut check).is_ok() && check == words
     }
 

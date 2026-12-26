@@ -88,7 +88,9 @@ async fn main() {
         private_key,
     };
     let shared = Shared::new(Node::new(config, random));
-    let update_key = fs::read(state.join("update-key")).ok().and_then(|k| k.try_into().ok());
+    let update_key = fs::read(state.join("update-key"))
+        .ok()
+        .and_then(|k| k.try_into().ok());
     let updater = update_key.and_then(|key| Updater::new(&key, 100, Box::new(Files(state.into()))));
     shared.with(|node| {
         node.updater = updater;

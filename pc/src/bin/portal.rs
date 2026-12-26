@@ -9,7 +9,11 @@ use tokio::{
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let network = |ssid: &str, signal, open| Network { ssid: ssid.into(), signal, open };
+    let network = |ssid: &str, signal, open| Network {
+        ssid: ssid.into(),
+        signal,
+        open,
+    };
     let page = Page {
         device: "esp32c6-exit-node".into(),
         reason: "The Wi-Fi \"Home\" cannot be reached.",
@@ -48,7 +52,9 @@ async fn main() {
         }
     };
     let http = async {
-        let listener = TcpListener::bind(("0.0.0.0", args[1].parse().unwrap())).await.unwrap();
+        let listener = TcpListener::bind(("0.0.0.0", args[1].parse().unwrap()))
+            .await
+            .unwrap();
         loop {
             let (mut socket, _) = listener.accept().await.unwrap();
             let (mut request, mut buf) = (Vec::new(), [0; 1024]);

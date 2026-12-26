@@ -2,7 +2,10 @@ fn main() {
     testnet();
     // The time of the build. Updates over the network never go back to an older one.
     println!("cargo:rerun-if-env-changed=BUILD");
-    println!("cargo:rustc-env=BUILD={}", std::env::var("BUILD").unwrap_or("0".into()));
+    println!(
+        "cargo:rustc-env=BUILD={}",
+        std::env::var("BUILD").unwrap_or("0".into())
+    );
     linker_be_nice();
     // make sure linkall.x is the last linker script (otherwise might cause problems with flip-link)
     println!("cargo:rustc-link-arg=-Tlinkall.x");

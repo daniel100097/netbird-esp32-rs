@@ -157,7 +157,11 @@ pub enum Reply {
 /// Answers an HTTP request, as far as it has arrived.
 pub fn http(request: &[u8], page: &Page) -> Reply {
     let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
-        return if request.len() < REQUEST_MAX { Reply::Wait } else { Reply::Send(answer("413 Too Large", "", "")) };
+        return if request.len() < REQUEST_MAX {
+            Reply::Wait
+        } else {
+            Reply::Send(answer("413 Too Large", "", ""))
+        };
     };
     let head = String::from_utf8_lossy(&request[..end]).into_owned();
     let mut lines = head.split("\r\n");
@@ -165,7 +169,9 @@ pub fn http(request: &[u8], page: &Page) -> Reply {
     let (method, path) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
     let header = |name: &str| {
         let line = head.split("\r\n").skip(1).filter_map(|l| l.split_once(':'));
-        line.into_iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map_or("", |(_, value)| value.trim())
+        line.into_iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map_or("", |(_, value)| value.trim())
     };
     let own = core::net::Ipv4Addr::from(ADDRESS).to_string();
     // Phones ask a known page of their maker. Sending them here makes them show the setup page.
@@ -179,7 +185,9 @@ pub fn http(request: &[u8], page: &Page) -> Reply {
             if len > REQUEST_MAX - end.min(REQUEST_MAX) {
                 return Reply::Send(answer("413 Too Large", "", ""));
             }
-            let Some(body) = request.get(end + 4..end + 4 + len) else { return Reply::Wait };
+            let Some(body) = request.get(end + 4..end + 4 + len) else {
+                return Reply::Wait;
+            };
             match settings(body, page) {
                 Ok(settings) => Reply::Save(answer("200 OK", "", &done(page, &settings[0].1)), settings),
                 Err(problem) => Reply::Send(answer("200 OK", "", &form(page, problem))),
@@ -196,11 +204,18 @@ fn settings(body: &[u8], page: &Page) -> Result<Vec<(&'static str, String)>, &'s
             let at = pair.iter().position(|&b| b == b'=')?;
             Some((&pair[..at], &pair[at + 1..]))
         });
-        let value = pairs.into_iter().find(|(n, _)| *n == name.as_bytes()).map_or(&[][..], |(_, value)| value);
+        let value = pairs
+            .into_iter()
+            .find(|(n, _)| *n == name.as_bytes())
+            .map_or(&[][..], |(_, value)| value);
         decode(value)
     };
     let chosen = field("ssid")?;
-    let ssid = if chosen.is_empty() { field("other")? } else { chosen };
+    let ssid = if chosen.is_empty() {
+        field("other")?
+    } else {
+        chosen
+    };
     let password = field("password")?;
     if !(1..=32).contains(&ssid.len()) {
         return Err("Please choose a network.");
@@ -243,7 +258,10 @@ fn decode(value: &[u8]) -> Result<String, &'static str> {
             byte => byte,
         });
     }
-    String::from_utf8(out).ok().filter(|s| !s.chars().any(char::is_control)).ok_or(BAD)
+    String::from_utf8(out)
+        .ok()
+        .filter(|s| !s.chars().any(char::is_control))
+        .ok_or(BAD)
 }
 
 fn answer(status: &str, headers: &str, body: &str) -> Vec<u8> {
@@ -305,7 +323,11 @@ fn form(page: &Page, problem: &str) -> String {
             -75.. => "good",
             _ => "weak",
         };
-        let checked = if network.ssid == page.current { " checked" } else { "" };
+        let checked = if network.ssid == page.current {
+            " checked"
+        } else {
+            ""
+        };
         let open = if network.open { "open, " } else { "" };
         out += &format!(
             "<label class=n><input type=radio name=ssid value=\"{ssid}\"{checked}><b>{ssid}</b><small>{open}{signal}</small></label>"
@@ -339,39 +361,64 @@ mod tests {
     use super::*;
 
     fn page(first_time: bool) -> Page {
-        let network = |ssid: &str, open| Network { ssid: ssid.into(), signal: -50, open };
+        let network = |ssid: &str, open| Network {
+            ssid: ssid.into(),
+            signal: -50,
+            open,
+        };
         Page {
             device: "node".into(),
             reason: "Why",
-            networks: std::vec![network("Home & \"Garden\"", false), network("<script>x</script>", true)],
+            networks: std::vec![
+                network("Home & \"Garden\"", false),
+                network("<script>x</script>", true)
+            ],
             current: "Home & \"Garden\"".into(),
             first_time,
         }
     }
 
     fn post(body: &str, first_time: bool) -> Reply {
-        let head = format!("POST / HTTP/1.1\r\nHOST: 192.168.4.1\r\nContent-Length: {}\r\n\r\n", body.len());
+        let head = format!(
+            "POST / HTTP/1.1\r\nHOST: 192.168.4.1\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
         http((head + body).as_bytes(), &page(first_time))
     }
 
     fn text(reply: Reply) -> String {
-        let (Reply::Send(data) | Reply::Save(data, _)) = reply else { panic!("waiting") };
+        let (Reply::Send(data) | Reply::Save(data, _)) = reply else {
+            panic!("waiting")
+        };
         String::from_utf8(data).unwrap()
     }
 
     #[test]
     fn saves_what_was_entered() {
-        let Reply::Save(_, settings) = post("ssid=Home+%26+%22Garden%22&other=&password=p%C3%A4ss+w%3Drd", false) else {
+        let Reply::Save(_, settings) = post(
+            "ssid=Home+%26+%22Garden%22&other=&password=p%C3%A4ss+w%3Drd",
+            false,
+        ) else {
             panic!()
         };
-        assert_eq!(settings, [("wifi_ssid", "Home & \"Garden\"".into()), ("wifi_password", "päss w=rd".into())]);
-        let Reply::Save(_, settings) =
-            post("ssid=&other=Hidden&password=12345678&host=https%3A%2F%2Fnb.example.com%2F&setup_key=+K+", true)
-        else {
+        assert_eq!(
+            settings,
+            [
+                ("wifi_ssid", "Home & \"Garden\"".into()),
+                ("wifi_password", "päss w=rd".into())
+            ]
+        );
+        let Reply::Save(_, settings) = post(
+            "ssid=&other=Hidden&password=12345678&host=https%3A%2F%2Fnb.example.com%2F&setup_key=+K+",
+            true,
+        ) else {
             panic!()
         };
         assert_eq!(settings[0].1, "Hidden");
-        assert_eq!(settings[2..], [("host", "nb.example.com".into()), ("setup_key", "K".into())]);
+        assert_eq!(
+            settings[2..],
+            [("host", "nb.example.com".into()), ("setup_key", "K".into())]
+        );
     }
 
     #[test]
@@ -387,9 +434,12 @@ mod tests {
         ] {
             assert!(text(post(body, false)).contains("class=e role=alert"), "{body}");
         }
-        assert!(text(post("ssid=A&password=12345678&host=evil%2Fx.y&setup_key=K", true)).contains("role=alert"));
+        assert!(
+            text(post("ssid=A&password=12345678&host=evil%2Fx.y&setup_key=K", true)).contains("role=alert")
+        );
         // Nobody can change the server once the device is set up.
-        let Reply::Save(_, settings) = post("ssid=A&password=12345678&host=evil.example&setup_key=K", false) else {
+        let Reply::Save(_, settings) = post("ssid=A&password=12345678&host=evil.example&setup_key=K", false)
+        else {
             panic!()
         };
         assert_eq!(settings.len(), 2);
@@ -400,11 +450,26 @@ mod tests {
         let html = text(http(b"GET / HTTP/1.1\r\nHost: 192.168.4.1\r\n\r\n", &page(false)));
         assert!(html.contains("Home &amp; &quot;Garden&quot;") && !html.contains("<script>"));
         assert!(!html.contains("setup_key"));
-        let phone = text(http(b"GET /generate_204 HTTP/1.1\r\nHost: connectivitycheck.gstatic.com\r\n\r\n", &page(false)));
+        let phone = text(http(
+            b"GET /generate_204 HTTP/1.1\r\nHost: connectivitycheck.gstatic.com\r\n\r\n",
+            &page(false),
+        ));
         assert!(phone.starts_with("HTTP/1.1 302") && phone.contains("Location: http://192.168.4.1/\r\n"));
-        assert_eq!(http(b"POST / HTTP/1.1\r\nHost: 192.168.4.1\r\nContent-Length: 9\r\n\r\nssid", &page(false)), Reply::Wait);
+        assert_eq!(
+            http(
+                b"POST / HTTP/1.1\r\nHost: 192.168.4.1\r\nContent-Length: 9\r\n\r\nssid",
+                &page(false)
+            ),
+            Reply::Wait
+        );
         assert!(text(http(&[b'a'; REQUEST_MAX], &page(false))).contains("413"));
-        assert!(text(http(b"POST / HTTP/1.1\r\nHost: 192.168.4.1\r\nContent-Length: 99999999\r\n\r\n", &page(false))).contains("413"));
+        assert!(
+            text(http(
+                b"POST / HTTP/1.1\r\nHost: 192.168.4.1\r\nContent-Length: 99999999\r\n\r\n",
+                &page(false)
+            ))
+            .contains("413")
+        );
     }
 
     #[test]
@@ -421,12 +486,17 @@ mod tests {
         };
         let mut leases = Leases::default();
         let offer = dhcp(&request(1, 7, &[]), &mut leases).unwrap();
-        assert_eq!((&offer[4..8], &offer[16..20], offer[242]), (&b"xid!"[..], &[192, 168, 4, 2][..], 2));
+        assert_eq!(
+            (&offer[4..8], &offer[16..20], offer[242]),
+            (&b"xid!"[..], &[192, 168, 4, 2][..], 2)
+        );
         let ask = [50, 4, 192, 168, 4, 2, 54, 4, 192, 168, 4, 1];
         assert_eq!(dhcp(&request(3, 7, &ask), &mut leases).unwrap()[242], 5);
         assert_eq!(dhcp(&request(3, 8, &ask), &mut leases).unwrap()[242], 6); // somebody else's
         assert!(dhcp(&request(3, 7, &[54, 4, 1, 1, 1, 1]), &mut leases).is_none());
-        assert!(dhcp(&[1; 100], &mut leases).is_none() && dhcp(&request(1, 7, &[50, 200]), &mut leases).is_none());
+        assert!(
+            dhcp(&[1; 100], &mut leases).is_none() && dhcp(&request(1, 7, &[50, 200]), &mut leases).is_none()
+        );
 
         let query = b"\x12\x34\x01\0\0\x01\0\0\0\0\0\0\x05apple\x03com\0\0\x01\0\x01";
         let reply = dns(query).unwrap();
