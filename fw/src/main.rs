@@ -30,7 +30,7 @@ use embassy_futures::{
     select::select,
 };
 use embassy_net::{
-    IpEndpoint, Runner, Stack, StackResources,
+    IpAddress, IpEndpoint, Runner, Stack, StackResources,
     dns::DnsQueryType,
     tcp::TcpSocket,
     udp::{PacketMetadata, UdpSocket},
@@ -56,7 +56,7 @@ use esp_radio::wifi::{
 use netbird_core::{
     base64,
     node::{Config, Node},
-    update::Updater,
+    update::{self, Updater},
 };
 use netbird_net::{
     Kind, Shared,
@@ -177,18 +177,21 @@ async fn main(spawner: Spawner) -> ! {
     let shared: &'static Shared = SHARED.init(Shared::new(Node::new(config, random)));
     let link: &'static Link = LINK.init(Link::default());
     println!("public key {}", shared.node.borrow().public_key());
-    let updater = Updater::new(
+    let mut updater = Updater::new(
         UPDATE_KEY,
         env!("BUILD").parse().unwrap_or(0),
         Box::new(Slot::new(flash)),
     );
-    shared.node.borrow_mut().updater = updater;
+    // During the trial the other slot holds the firmware to go back to, so it must not be overwritten.
+    if !trial {
+        shared.node.borrow_mut().updater = updater.take();
+    }
     let button = Input::new(p.GPIO9, InputConfig::default().with_pull(Pull::Up));
 
     // Some networks have a second DHCP server that refuses what the first one has granted.
     let mut dhcp = embassy_net::DhcpConfig::default();
     dhcp.ignore_naks = true;
-    static RESOURCES: StaticCell<StackResources<6>> = StaticCell::new();
+    static RESOURCES: StaticCell<StackResources<7>> = StaticCell::new();
     let mut seed = [0; 8];
     random(&mut seed);
     let (stack, runner) = embassy_net::new(
@@ -203,6 +206,7 @@ async fn main(spawner: Spawner) -> ! {
     );
     spawner.spawn(network(runner).unwrap());
     spawner.spawn(stay_connected(wifi).unwrap());
+    spawner.spawn(serve_updates(stack, shared).unwrap());
     spawner.spawn(serve_console(Console::new(usb, flash, settings), button, shared).unwrap());
 
     // Without the time no certificate is valid.
@@ -216,6 +220,7 @@ async fn main(spawner: Spawner) -> ! {
     let feed = async {
         loop {
             watchdog.feed();
+            restart_if_due(shared, trial).await;
             Timer::after_secs(1).await;
         }
     };
@@ -233,25 +238,13 @@ async fn main(spawner: Spawner) -> ! {
         loop {
             shared.with(|node| node.tick(now()));
             watchdog.feed();
-            let (status, updated) = {
-                let node = shared.node.borrow();
-                (
-                    node.status(now()),
-                    node.updater.as_ref().is_some_and(Updater::is_done),
-                )
-            };
+            let status = shared.node.borrow().status(now());
             if trial && status.synced && status.relay {
                 ota::confirm(flash);
                 trial = false;
+                shared.node.borrow_mut().updater = updater.take();
             }
-            if updated || trial && now() > TRIAL_MS {
-                println!(
-                    "restarting for {}",
-                    if updated { "the update" } else { "the old firmware" }
-                );
-                Timer::after_secs(2).await; // let the last answer out
-                software_reset();
-            }
+            restart_if_due(shared, trial).await;
             Timer::after_secs(1).await;
         }
     };
@@ -282,6 +275,24 @@ async fn main(spawner: Spawner) -> ! {
     unreachable!()
 }
 
+/// Starts a new firmware that has arrived, or the old one when the trial of this one took too long.
+async fn restart_if_due(shared: &Shared, trial: bool) {
+    let updated = shared
+        .node
+        .borrow()
+        .updater
+        .as_ref()
+        .is_some_and(Updater::is_done);
+    if updated || trial && now() > TRIAL_MS {
+        println!(
+            "restarting for {}",
+            if updated { "the update" } else { "the old firmware" }
+        );
+        Timer::after_secs(2).await; // let the last answer out
+        software_reset();
+    }
+}
+
 fn learn_lan(stack: Stack<'static>, shared: &Shared, link: &Link) {
     if let Some(config) = stack.config_v4() {
         let ip = config.address.address().octets();
@@ -294,6 +305,33 @@ fn learn_lan(stack: Stack<'static>, shared: &Shared, link: &Link) {
 #[embassy_executor::task]
 async fn network(mut runner: Runner<'static, Router>) {
     runner.run().await;
+}
+
+/// Takes signed updates from the Wi-Fi, also when NetBird cannot be reached. Those from peers go through
+/// the node.
+#[embassy_executor::task]
+async fn serve_updates(stack: Stack<'static>, shared: &'static Shared) {
+    let (mut rx_meta, mut tx_meta) = ([PacketMetadata::EMPTY; 2], [PacketMetadata::EMPTY; 2]);
+    let (mut rx, mut tx) = (alloc::vec![0; 2600], alloc::vec![0; 256]);
+    let mut message = alloc::vec![0; 1300];
+    let mut socket = UdpSocket::new(stack, &mut rx_meta, &mut rx, &mut tx_meta, &mut tx);
+    socket.bind(update::PORT).unwrap();
+    loop {
+        let Ok((len, from)) = socket.recv_from(&mut message).await else {
+            continue; // too long
+        };
+        let IpAddress::Ipv4(address) = from.endpoint.addr;
+        let client = (address.octets(), from.endpoint.port);
+        let answer = shared
+            .node
+            .borrow_mut()
+            .updater
+            .as_mut()
+            .and_then(|u| u.receive(now(), client, &message[..len]));
+        if let Some(answer) = answer {
+            socket.send_to(&answer, from).await.ok();
+        }
+    }
 }
 
 #[embassy_executor::task]
@@ -457,12 +495,12 @@ async fn serve_console(mut console: Console, button: Input<'static>, shared: &'s
 
 fn show_status(shared: &Shared) {
     let s = shared.node.borrow().status(now());
-    let address = s
-        .address
-        .map_or(String::from("-"), |a| core::net::Ipv4Addr::from(a.ip).to_string());
+    let text =
+        |ip: Option<[u8; 4]>| ip.map_or(String::from("-"), |ip| core::net::Ipv4Addr::from(ip).to_string());
+    let (address, wifi) = (text(s.address.map(|a| a.ip)), text(shared.node.borrow().wan));
     let exit = s.routes.iter().any(|r| r.bits == 0);
     println!(
-        "status: server {}, relay {}, address {address}, peers {}/{}, exit node {}, connections {}, \
+        "status: server {}, relay {}, address {address}, Wi-Fi address {wifi}, peers {}/{}, exit node {}, connections {}, \
          out {} KB, in {} KB, refused {}, free memory {} KB, up {} s",
         if s.synced { "ok" } else { "-" },
         if s.relay { "ok" } else { "-" },

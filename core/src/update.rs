@@ -1,5 +1,5 @@
-//! Firmware updates over the NetBird network: a small TFTP server (RFC 1350, 2347, 2348) that only
-//! accepts files signed with the right key.
+//! Firmware updates over the network: a small TFTP server (RFC 1350, 2347, 2348) that only accepts files
+//! signed with the right key.
 //!
 //! A file starts with a header, so that nothing is written before the signature was checked:
 //! `MAGIC`, build number, length of the image, SHA-256 of the image, Ed25519 signature of all that.
