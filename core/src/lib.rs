@@ -12,6 +12,7 @@ mod huffman;
 pub mod ip;
 pub mod nat;
 pub mod node;
+pub mod portal;
 pub mod proto;
 pub mod wg;
 pub mod ws;
