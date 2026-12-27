@@ -30,7 +30,7 @@ use crate::{
 
 /// The server switches features by this version. Newer ones would promise things that are missing
 /// here, like waiting for connections on demand. The part behind the plus is ignored.
-const VERSION: &str = "0.44.0+esp32c6-exit-node";
+const VERSION: &str = "0.44.0+esp32-exit-node";
 const MANAGEMENT: &str = "/management.ManagementService/";
 const SIGNAL: &str = "/signalexchange.SignalExchange/";
 const PERMISSION_DENIED: u32 = 7;
