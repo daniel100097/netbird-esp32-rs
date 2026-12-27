@@ -4,7 +4,7 @@
 //! A file starts with a header, so that nothing is written before the signature was checked:
 //! `MAGIC`, build number, length of the image, SHA-256 of the image, Ed25519 signature of all that.
 
-use alloc::{boxed::Box, vec::Vec};
+use alloc::{boxed::Box, string::String, vec::Vec};
 
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use log::{info, warn};
@@ -68,6 +68,8 @@ pub struct Updater {
     storage: Box<dyn Storage>,
     transfer: Option<Transfer>,
     done: bool,
+    /// One line for whoever reads the file `status`.
+    pub status: String,
 }
 
 impl Updater {
@@ -80,12 +82,18 @@ impl Updater {
             storage,
             transfer: None,
             done: false,
+            status: String::new(),
         })
     }
 
     /// Whether a new firmware is ready to be started.
     pub fn is_done(&self) -> bool {
         self.done
+    }
+
+    /// Whether somebody is sending an update.
+    pub fn is_busy(&self, now: u64) -> bool {
+        self.transfer.as_ref().is_some_and(|t| now - t.heard < SILENCE_MS)
     }
 
     /// Handles a message. Returns the answer.
@@ -98,13 +106,16 @@ impl Updater {
                 None
             }
             // Reading any file tells which firmware runs.
-            [0, READ_REQUEST, ..] => Some(
-                [
-                    &[0, DATA, 0, 1],
-                    alloc::format!("build {}\n", self.build).as_bytes(),
-                ]
-                .concat(),
-            ),
+            [0, READ_REQUEST, name @ ..] => {
+                let mut text = alloc::format!("build {}\n", self.build);
+                if name.starts_with(b"status\0") {
+                    text += &self.status;
+                    // A longer one would need a second block.
+                    text.truncate(510);
+                    text.push('\n');
+                }
+                Some([&[0, DATA, 0, 1], text.as_bytes()].concat())
+            }
             _ => None,
         }
     }
@@ -376,10 +387,14 @@ mod tests {
         assert_eq!(updater.receive(1, other, hello).unwrap()[1], ERROR);
         assert!(updater.receive(1, other, &[0, DATA, 0, 1, 9]).is_none());
         assert_eq!(updater.receive(30_000, other, hello).unwrap()[1], ACK);
-        assert_eq!(
-            updater.receive(0, ME, b"\0\x01status\0octet\0").unwrap(),
-            b"\0\x03\0\x01build 100\n"
-        );
+        assert!(updater.is_busy(31_000) && !updater.is_busy(60_000));
+        updater.status = "all is well".into();
+        for (request, answer) in [
+            (&b"\0\x01version\0octet\0"[..], &b"\0\x03\0\x01build 100\n"[..]),
+            (b"\0\x01status\0octet\0", b"\0\x03\0\x01build 100\nall is well\n"),
+        ] {
+            assert_eq!(updater.receive(0, ME, request).unwrap(), answer);
+        }
         assert!(updater.receive(0, ME, &[]).is_none());
     }
 }

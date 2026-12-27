@@ -15,6 +15,7 @@ extern crate alloc;
 
 mod ota;
 mod portal;
+mod power;
 mod router;
 mod settings;
 
@@ -27,7 +28,7 @@ use core::cell::RefCell;
 use embassy_executor::Spawner;
 use embassy_futures::{
     join::{join, join5},
-    select::select,
+    select::{Either, select},
 };
 use embassy_net::{
     IpAddress, IpEndpoint, Runner, Stack, StackResources,
@@ -106,7 +107,8 @@ async fn main(spawner: Spawner) -> ! {
     esp_println::logger::init_logger_from_env();
     esp_alloc::heap_allocator!(#[esp_hal::ram(reclaimed)] size: esp_bootloader_esp_idf::RECLAIMED_MEMORY_SIZE);
     esp_alloc::heap_allocator!(size: 270 * 1024);
-    esp_rtos::start(TimerGroup::new(p.TIMG0).timer0);
+    let sleep = esp_rtos::sleep::configure(p.LPWR);
+    esp_rtos::start_with_idle_hook(TimerGroup::new(p.TIMG0).timer0, sleep.light_sleep_hook);
 
     println!(
         "exit-node-fw {}, build {}, started by {:?}",
@@ -124,6 +126,7 @@ async fn main(spawner: Spawner) -> ! {
     let mut watchdog = Rtc::new(p.RTC_TIMER).rwdt;
     watchdog.set_timeout(RwdtStage::Stage0, esp_hal::time::Duration::from_secs(30));
     watchdog.enable();
+    power::watch_sleep_too();
 
     let incomplete = NEEDED.iter().any(|key| settings.get(key).is_none());
     if let Some(reason) = portal::requested().or(incomplete.then_some(Reason::NotSetUp)) {
@@ -205,7 +208,7 @@ async fn main(spawner: Spawner) -> ! {
         u64::from_le_bytes(seed),
     );
     spawner.spawn(network(runner).unwrap());
-    spawner.spawn(stay_connected(wifi).unwrap());
+    spawner.spawn(stay_connected(wifi, shared).unwrap());
     spawner.spawn(serve_updates(stack, shared).unwrap());
     spawner.spawn(serve_console(Console::new(usb, flash, settings), button, shared).unwrap());
 
@@ -234,15 +237,22 @@ async fn main(spawner: Spawner) -> ! {
             }
         }
     };
+    let mut meter = power::Meter::new(TimerGroup::new(p.TIMG1).timer0);
     let tick = async {
         loop {
             shared.with(|node| node.tick(now()));
             watchdog.feed();
+            meter.tick();
             let status = shared.node.borrow().status(now());
-            if trial && status.synced && status.relay {
+            // It must also still be connected after it has slept for a while.
+            if trial && status.synced && status.relay && power::is_proven() {
                 ota::confirm(flash);
                 trial = false;
                 shared.node.borrow_mut().updater = updater.take();
+            }
+            let text = describe(shared) + &meter.describe();
+            if let Some(updater) = &mut shared.node.borrow_mut().updater {
+                updater.status = text;
             }
             restart_if_due(shared, trial).await;
             Timer::after_secs(1).await;
@@ -335,14 +345,21 @@ async fn serve_updates(stack: Stack<'static>, shared: &'static Shared) {
 }
 
 #[embassy_executor::task]
-async fn stay_connected(mut wifi: WifiController<'static>) {
+async fn stay_connected(mut wifi: WifiController<'static>, shared: &'static Shared) {
     let (mut worked, mut refused, mut lost) = (false, 0, now());
     loop {
         match with_timeout(Duration::from_secs(30), wifi.connect_async()).await {
             Ok(Ok(info)) => {
                 println!("Wi-Fi connected on channel {}", info.channel);
                 worked = true;
-                let reason = wifi.wait_for_disconnect_async().await;
+                let mut saver = power::Saver::new(&mut wifi);
+                let reason = loop {
+                    let second = Timer::after_secs(1);
+                    match select(wifi.wait_for_disconnect_async(), second).await {
+                        Either::First(reason) => break reason,
+                        Either::Second(()) => saver.tick(&mut wifi, shared),
+                    }
+                };
                 println!("Wi-Fi lost: {:?}", reason.map(|r| r.reason));
                 lost = now();
             }
@@ -473,34 +490,46 @@ async fn set_clock(stack: Stack<'static>, shared: &Shared) -> bool {
 }
 
 #[embassy_executor::task]
-async fn serve_console(mut console: Console, button: Input<'static>, shared: &'static Shared) {
+async fn serve_console(console: Console, button: Input<'static>, shared: &'static Shared) {
     let (mut last, mut released) = (None, now());
+    let mut console = Some(console);
     loop {
-        console.poll(Some(shared));
-        let mut status = shared.node.borrow().status(now());
-        // Traffic alone is no news.
-        (status.sent, status.received, status.refused, status.connections) = (0, 0, 0, 0);
-        if last.as_ref() != Some(&status) {
-            show_status(shared);
-            last = Some(status);
+        if let Some(console) = &mut console {
+            console.poll(Some(shared));
+            let mut status = shared.node.borrow().status(now());
+            // Traffic alone is no news.
+            (status.sent, status.received, status.refused, status.connections) = (0, 0, 0, 0);
+            if last.as_ref() != Some(&status) {
+                show_status(shared);
+                last = Some(status);
+            }
+        }
+        // The console keeps the chip awake, because USB does not work while it sleeps. A computer shows
+        // up within seconds, and connecting one later means new power and with it a new start.
+        if now() > 10_000 && !power::has_usb_host() {
+            console = None;
         }
         if button.is_high() {
             released = now();
         } else if now() - released > 3000 {
             portal::open(Reason::Asked);
         }
-        Timer::after_millis(50).await;
+        Timer::after_millis(if console.is_some() { 50 } else { 1000 }).await;
     }
 }
 
 fn show_status(shared: &Shared) {
+    println!("status: {}", describe(shared));
+}
+
+fn describe(shared: &Shared) -> String {
     let s = shared.node.borrow().status(now());
     let text =
         |ip: Option<[u8; 4]>| ip.map_or(String::from("-"), |ip| core::net::Ipv4Addr::from(ip).to_string());
     let (address, wifi) = (text(s.address.map(|a| a.ip)), text(shared.node.borrow().wan));
     let exit = s.routes.iter().any(|r| r.bits == 0);
-    println!(
-        "status: server {}, relay {}, address {address}, Wi-Fi address {wifi}, peers {}/{}, exit node {}, connections {}, \
+    alloc::format!(
+        "server {}, relay {}, address {address}, Wi-Fi address {wifi}, peers {}/{}, exit node {}, connections {}, \
          out {} KB, in {} KB, refused {}, free memory {} KB, up {} s",
         if s.synced { "ok" } else { "-" },
         if s.relay { "ok" } else { "-" },
@@ -513,7 +542,7 @@ fn show_status(shared: &Shared) {
         s.refused,
         esp_alloc::HEAP.free() / 1024,
         now() / 1000,
-    );
+    )
 }
 
 struct Console {
