@@ -7,7 +7,7 @@
 use alloc::{format, string::String};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
-use esp_hal::{peripherals::USB_DEVICE, rtc_cntl::SocResetReason, system::reset_reason, timer::Timer};
+use esp_hal::{rtc_cntl::SocResetReason, system::reset_reason, timer::Timer};
 use esp_println::println;
 use esp_radio::wifi::{PowerSaveMode, WifiController};
 use netbird_net::{Shared, now};
@@ -39,8 +39,19 @@ pub fn is_proven() -> bool {
 }
 
 /// Whether a computer is connected, not only a charger. It sends a USB frame every millisecond.
-pub fn has_usb_host() -> bool {
-    USB_DEVICE::regs().int_raw().read().sof().bit_is_set()
+#[cfg(feature = "esp32c6")]
+pub fn has_console() -> bool {
+    esp_hal::peripherals::USB_DEVICE::regs()
+        .int_raw()
+        .read()
+        .sof()
+        .bit_is_set()
+}
+
+/// Here the console does not hinder anything.
+#[cfg(feature = "esp32c3")]
+pub fn has_console() -> bool {
+    true
 }
 
 /// The watchdog normally pauses during sleep. Then nothing would help if the chip did not wake up.

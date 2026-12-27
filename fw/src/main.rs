@@ -1,6 +1,6 @@
 //! A NetBird exit node on an ESP32-C6 or ESP32-C3.
 //!
-//! Lines on the USB serial port:
+//! Lines on the serial port:
 //! - `!set KEY VALUE`   changes a setting: wifi_ssid, wifi_password, host, name, setup_key
 //! - `!save`            stores the settings and restarts
 //! - `!forget`          deletes the identity, the device then registers as a new peer
@@ -49,7 +49,6 @@ use esp_hal::{
     rtc_cntl::{Rtc, RwdtStage},
     system::software_reset,
     timer::timg::TimerGroup,
-    usb::usb_serial_jtag::UsbSerialJtag,
 };
 use esp_println::println;
 use esp_radio::wifi::{
@@ -111,16 +110,18 @@ async fn main(spawner: Spawner) -> ! {
     esp_alloc::heap_allocator!(size: board::HEAP);
     let timer = TimerGroup::new(p.TIMG0).timer0;
     #[cfg(feature = "esp32c6")]
-    let (usb_plus, usb_minus, button) = {
+    let (serial, button) = {
         let sleep = esp_rtos::sleep::configure(p.LPWR);
         esp_rtos::start_with_idle_hook(timer, sleep.light_sleep_hook);
-        (p.GPIO13, p.GPIO12, p.GPIO9)
+        let serial = board::Serial::new(p.USB_DEVICE, p.GPIO13, p.GPIO12, Default::default());
+        (serial.unwrap(), p.GPIO9)
     };
     // ponytail: only the radio saves power here, sleep of the whole chip is not tested on the C3.
     #[cfg(feature = "esp32c3")]
-    let (usb_plus, usb_minus, button) = {
+    let (serial, button) = {
         esp_rtos::start(timer);
-        (p.GPIO19, p.GPIO18, p.GPIO9)
+        let serial = board::Serial::new(p.UART0, Default::default()).unwrap();
+        (serial.with_rx(p.GPIO20).with_tx(p.GPIO21), p.GPIO9)
     };
 
     println!(
@@ -133,7 +134,6 @@ async fn main(spawner: Spawner) -> ! {
     let flash: SharedFlash = FLASH.init(Flash::new(p.FLASH, Default::default()).unwrap().into());
     let mut trial = ota::begin(flash);
     let mut settings = Settings::load(&mut flash.borrow_mut());
-    let usb = UsbSerialJtag::new(p.USB_DEVICE, usb_plus, usb_minus, Default::default()).unwrap();
 
     // Restarts the chip if the main loop hangs.
     let mut watchdog = Rtc::new(p.RTC_TIMER).rwdt;
@@ -144,7 +144,7 @@ async fn main(spawner: Spawner) -> ! {
 
     let incomplete = NEEDED.iter().any(|key| settings.get(key).is_none());
     if let Some(reason) = portal::requested().or(incomplete.then_some(Reason::NotSetUp)) {
-        portal::run(p.WIFI, Console::new(usb, flash, settings), watchdog, reason).await;
+        portal::run(p.WIFI, Console::new(serial, flash, settings), watchdog, reason).await;
     }
 
     // The radio also feeds the random numbers, so it comes before the key.
@@ -225,7 +225,7 @@ async fn main(spawner: Spawner) -> ! {
     spawner.spawn(stay_connected(wifi, shared).unwrap());
     spawner.spawn(serve_updates(stack, shared).unwrap());
     spawner.spawn(portal::serve_page(stack, shared, flash).unwrap());
-    spawner.spawn(serve_console(Console::new(usb, flash, settings), button, shared).unwrap());
+    spawner.spawn(serve_console(Console::new(serial, flash, settings), button, shared).unwrap());
 
     // Without the time no certificate is valid.
     let start = async {
@@ -523,7 +523,7 @@ async fn serve_console(console: Console, button: Input<'static>, shared: &'stati
         }
         // The console keeps the chip awake, because USB does not work while it sleeps. A computer shows
         // up within seconds, and connecting one later means new power and with it a new start.
-        if now() > 10_000 && !power::has_usb_host() {
+        if now() > 10_000 && !power::has_console() {
             console = None;
         }
         if button.is_high() {
@@ -568,16 +568,16 @@ fn describe(shared: &Shared) -> String {
 }
 
 struct Console {
-    usb: UsbSerialJtag<'static, Blocking>,
+    serial: board::Serial,
     flash: SharedFlash,
     settings: Settings,
     line: String,
 }
 
 impl Console {
-    fn new(usb: UsbSerialJtag<'static, Blocking>, flash: SharedFlash, settings: Settings) -> Self {
+    fn new(serial: board::Serial, flash: SharedFlash, settings: Settings) -> Self {
         Self {
-            usb,
+            serial,
             flash,
             settings,
             line: String::new(),
@@ -603,7 +603,7 @@ impl Console {
 
     fn poll(&mut self, shared: Option<&Shared>) {
         let mut byte = [0];
-        while matches!(self.usb.read_buffered(&mut byte), Ok(1)) {
+        while matches!(self.serial.read_buffered(&mut byte), Ok(1)) {
             match byte[0] {
                 b'\r' | b'\n' => {
                     let line = core::mem::take(&mut self.line);
