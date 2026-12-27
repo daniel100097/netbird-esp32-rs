@@ -1,6 +1,7 @@
-//! Runs the setup portal on Linux, to try it with real clients: portal INTERFACE HTTP-PORT [first-time]
+//! Runs the setup portal on Linux, to try it with real clients: portal INTERFACE|none HTTP-PORT
+//! [first-time|home]
 
-use netbird_core::portal::{self, Network, Page, Reply};
+use netbird_core::portal::{self, Guard, Network, Page, Reply};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, UdpSocket},
@@ -14,7 +15,9 @@ async fn main() {
         signal,
         open,
     };
-    let page = Page {
+    let kind = args.get(2).map_or("", String::as_str);
+    let known = |text: &str| if kind == "first-time" { "" } else { text }.to_string();
+    let mut page = Page {
         device: "esp32c6-exit-node".into(),
         reason: "The Wi-Fi \"Home\" cannot be reached.",
         networks: vec![
@@ -23,9 +26,25 @@ async fn main() {
             network("Café <Guest>", -71, true),
             network("FRITZ!Box 7590", -83, false),
         ],
-        current: "Home".into(),
-        first_time: args.get(2).is_some(),
+        current: known("Home"),
+        host: known("netbird.example.com"),
+        guard: None,
     };
+    if kind == "home" {
+        page.reason = "Settings of this NetBird exit node.";
+        page.networks.truncate(1);
+        page.guard = Some(Guard {
+            status: vec![
+                ("NetBird", "connected".into()),
+                ("NetBird address", "100.64.0.7".into()),
+                ("Exit node", "yes".into()),
+                ("Devices", "17 of 26 connected".into()),
+                ("Running for", "3 h 12 min".into()),
+                ("Firmware", "1798374849".into()),
+            ],
+            password: "test1234".into(),
+        });
+    }
     let udp = async |port: u16| {
         let socket = UdpSocket::bind(("0.0.0.0", port)).await.expect("port 53 and 67");
         socket.set_broadcast(true).unwrap();

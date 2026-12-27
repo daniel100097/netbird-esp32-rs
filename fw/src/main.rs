@@ -1,4 +1,4 @@
-//! A NetBird exit node on an ESP32-C6.
+//! A NetBird exit node on an ESP32-C6 or ESP32-C3.
 //!
 //! Lines on the USB serial port:
 //! - `!set KEY VALUE`   changes a setting: wifi_ssid, wifi_password, host, name, setup_key
@@ -13,6 +13,7 @@
 
 extern crate alloc;
 
+mod board;
 mod ota;
 mod portal;
 mod power;
@@ -22,6 +23,7 @@ mod settings;
 use alloc::{
     boxed::Box,
     string::{String, ToString},
+    vec::Vec,
 };
 use core::cell::RefCell;
 
@@ -106,9 +108,20 @@ async fn main(spawner: Spawner) -> ! {
     let p = esp_hal::init(esp_hal::Config::default().with_cpu_clock(CpuClock::max()));
     esp_println::logger::init_logger_from_env();
     esp_alloc::heap_allocator!(#[esp_hal::ram(reclaimed)] size: esp_bootloader_esp_idf::RECLAIMED_MEMORY_SIZE);
-    esp_alloc::heap_allocator!(size: 270 * 1024);
-    let sleep = esp_rtos::sleep::configure(p.LPWR);
-    esp_rtos::start_with_idle_hook(TimerGroup::new(p.TIMG0).timer0, sleep.light_sleep_hook);
+    esp_alloc::heap_allocator!(size: board::HEAP);
+    let timer = TimerGroup::new(p.TIMG0).timer0;
+    #[cfg(feature = "esp32c6")]
+    let (usb_plus, usb_minus, button) = {
+        let sleep = esp_rtos::sleep::configure(p.LPWR);
+        esp_rtos::start_with_idle_hook(timer, sleep.light_sleep_hook);
+        (p.GPIO13, p.GPIO12, p.GPIO9)
+    };
+    // ponytail: only the radio saves power here, sleep of the whole chip is not tested on the C3.
+    #[cfg(feature = "esp32c3")]
+    let (usb_plus, usb_minus, button) = {
+        esp_rtos::start(timer);
+        (p.GPIO19, p.GPIO18, p.GPIO9)
+    };
 
     println!(
         "exit-node-fw {}, build {}, started by {:?}",
@@ -120,12 +133,13 @@ async fn main(spawner: Spawner) -> ! {
     let flash: SharedFlash = FLASH.init(Flash::new(p.FLASH, Default::default()).unwrap().into());
     let mut trial = ota::begin(flash);
     let mut settings = Settings::load(&mut flash.borrow_mut());
-    let usb = UsbSerialJtag::new(p.USB_DEVICE, p.GPIO13, p.GPIO12, Default::default()).unwrap();
+    let usb = UsbSerialJtag::new(p.USB_DEVICE, usb_plus, usb_minus, Default::default()).unwrap();
 
     // Restarts the chip if the main loop hangs.
     let mut watchdog = Rtc::new(p.RTC_TIMER).rwdt;
     watchdog.set_timeout(RwdtStage::Stage0, esp_hal::time::Duration::from_secs(30));
     watchdog.enable();
+    #[cfg(feature = "esp32c6")]
     power::watch_sleep_too();
 
     let incomplete = NEEDED.iter().any(|key| settings.get(key).is_none());
@@ -166,7 +180,7 @@ async fn main(spawner: Spawner) -> ! {
     let mut config = Config {
         host: text("host").unwrap(),
         setup_key: text("setup_key"),
-        name: text("name").unwrap_or("esp32c6-exit-node".into()),
+        name: settings.name().into(),
         private_key,
     };
     #[cfg(feature = "testnet")]
@@ -189,12 +203,12 @@ async fn main(spawner: Spawner) -> ! {
     if !trial {
         shared.node.borrow_mut().updater = updater.take();
     }
-    let button = Input::new(p.GPIO9, InputConfig::default().with_pull(Pull::Up));
+    let button = Input::new(button, InputConfig::default().with_pull(Pull::Up));
 
     // Some networks have a second DHCP server that refuses what the first one has granted.
     let mut dhcp = embassy_net::DhcpConfig::default();
     dhcp.ignore_naks = true;
-    static RESOURCES: StaticCell<StackResources<7>> = StaticCell::new();
+    static RESOURCES: StaticCell<StackResources<9>> = StaticCell::new();
     let mut seed = [0; 8];
     random(&mut seed);
     let (stack, runner) = embassy_net::new(
@@ -210,6 +224,7 @@ async fn main(spawner: Spawner) -> ! {
     spawner.spawn(network(runner).unwrap());
     spawner.spawn(stay_connected(wifi, shared).unwrap());
     spawner.spawn(serve_updates(stack, shared).unwrap());
+    spawner.spawn(portal::serve_page(stack, shared, flash).unwrap());
     spawner.spawn(serve_console(Console::new(usb, flash, settings), button, shared).unwrap());
 
     // Without the time no certificate is valid.
@@ -394,7 +409,7 @@ async fn stay_connected(mut wifi: WifiController<'static>, shared: &'static Shar
 async fn connect(stack: Stack<'static>, shared: &Shared, kind: Kind) {
     // The relay carries all the traffic. Its window decides about the speed.
     let (rx, tx) = if kind == Kind::Relay {
-        (24 * 1024, 16 * 1024)
+        board::RELAY_BUFFERS
     } else {
         (4096, 4096)
     };
@@ -524,11 +539,16 @@ fn show_status(shared: &Shared) {
     println!("status: {}", describe(shared));
 }
 
+fn address(ip: Option<[u8; 4]>) -> String {
+    ip.map_or("-".into(), |ip| core::net::Ipv4Addr::from(ip).to_string())
+}
+
 fn describe(shared: &Shared) -> String {
     let s = shared.node.borrow().status(now());
-    let text =
-        |ip: Option<[u8; 4]>| ip.map_or(String::from("-"), |ip| core::net::Ipv4Addr::from(ip).to_string());
-    let (address, wifi) = (text(s.address.map(|a| a.ip)), text(shared.node.borrow().wan));
+    let (address, wifi) = (
+        address(s.address.map(|a| a.ip)),
+        address(shared.node.borrow().wan),
+    );
     let exit = s.routes.iter().any(|r| r.bits == 0);
     alloc::format!(
         "server {}, relay {}, address {address}, Wi-Fi address {wifi}, peers {}/{}, exit node {}, connections {}, \
@@ -571,6 +591,14 @@ impl Console {
     /// Saves the settings.
     fn store(&self) -> bool {
         self.settings.save(&mut self.flash.borrow_mut())
+    }
+
+    /// Changes and saves settings.
+    fn change(&mut self, settings: Vec<(&str, String)>) -> bool {
+        for (key, value) in settings {
+            self.settings.set(key, &value);
+        }
+        self.store()
     }
 
     fn poll(&mut self, shared: Option<&Shared>) {

@@ -88,6 +88,11 @@ impl Storage for Slot {
     }
 
     fn write(&mut self, offset: usize, data: &[u8]) -> bool {
+        // The header of an image tells for which chip it is.
+        if offset == 0 && data.get(12) != Some(&crate::board::IMAGE_ID) {
+            println!("this update is for another chip");
+            return false;
+        }
         let at = self.offset + offset as u32;
         let mut bytes = data.to_vec();
         bytes.resize(data.len().next_multiple_of(4), 0xFF);

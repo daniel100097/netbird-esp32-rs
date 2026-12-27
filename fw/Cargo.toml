@@ -11,6 +11,10 @@ path  = "src/main.rs"
 test  = false
 
 [features]
+default = ["esp32c6"]
+# The chip, exactly one of them.
+esp32c6 = ["esp-alloc/esp32c6", "esp-backtrace/esp32c6", "esp-bootloader-esp-idf/esp32c6", "esp-hal/esp32c6", "esp-println/esp32c6", "esp-radio/esp32c6", "esp-rtos/esp32c6"]
+esp32c3 = ["esp-alloc/esp32c3", "esp-backtrace/esp32c3", "esp-bootloader-esp-idf/esp32c3", "esp-hal/esp32c3", "esp-println/esp32c3", "esp-radio/esp32c3", "esp-rtos/esp32c3"]
 # Uses the private test network of testnet.sh, see build.rs.
 testnet = []
 
@@ -21,17 +25,21 @@ embassy-futures        = "0.1"
 embassy-net            = { version = "0.9.1", features = ["dhcpv4", "dns", "medium-ethernet", "proto-ipv4", "tcp", "udp"] }
 embassy-net-driver     = "0.2"
 embassy-time           = "0.5.0"
-esp-alloc              = { version = "0.12.0", features = ["esp32c6"] }
-esp-backtrace          = { version = "0.21.0", features = ["custom-halt", "esp32c6", "panic-handler", "println"] }
-esp-bootloader-esp-idf = { version = "0.7.0", features = ["esp32c6", "unstable-hal"] }
-esp-hal                = { version = "~1.3.0", features = ["esp32c6", "unstable"] }
-esp-println            = { version = "0.19.0", default-features = false, features = ["critical-section", "esp32c6", "jtag-serial", "log-04"] }
-esp-radio              = { version = "1.0.0-rc.0", features = ["esp-alloc", "esp32c6", "unstable", "wifi"] }
-esp-rtos               = { version = "0.5.0", features = ["embassy", "esp-alloc", "esp-radio", "esp32c6"] }
+esp-alloc              = { version = "0.12.0", features = [] }
+esp-backtrace          = { version = "0.21.0", features = ["custom-halt", "panic-handler", "println"] }
+esp-bootloader-esp-idf = { version = "0.7.0", features = ["unstable-hal"] }
+esp-hal                = { version = "~1.3.0", features = ["unstable"] }
+esp-println            = { version = "0.19.0", default-features = false, features = ["critical-section", "jtag-serial", "log-04"] }
+esp-radio              = { version = "1.0.0-rc.0", features = ["esp-alloc", "unstable", "wifi"] }
+esp-rtos               = { version = "0.5.0", features = ["embassy", "esp-alloc", "esp-radio"] }
 log                    = "0.4.27"
 netbird-core           = { path = "../core" }
 netbird-net            = { path = "../net" }
 static_cell            = "2.1.1"
+
+# Only for a feature: the C3 has no atomic instructions, and a library of the TLS code needs them.
+[target.riscv32imc-unknown-none-elf.dependencies]
+spin = { version = "0.9", default-features = false, features = ["portable_atomic"] }
 
 [profile.release]
 codegen-units = 1

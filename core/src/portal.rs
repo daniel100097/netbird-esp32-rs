@@ -1,4 +1,5 @@
-//! The setup page that the device offers in its own Wi-Fi: answers for DHCP, DNS and HTTP.
+//! The page with the settings, in the Wi-Fi that the device itself opens for the setup (with answers for DHCP
+//! and DNS) and later in the network that it is in.
 
 use alloc::{
     format,
@@ -139,10 +140,19 @@ pub struct Page {
     pub reason: &'static str,
     /// Strongest first, without duplicates.
     pub networks: Vec<Network>,
-    /// The network in the settings.
+    /// The network in the settings, empty when the device has never been set up.
     pub current: String,
-    /// The device has never been set up, so ask for the NetBird server as well.
-    pub first_time: bool,
+    /// The NetBird server in the settings.
+    pub host: String,
+    /// Outside of the setup network, which has a password itself.
+    pub guard: Option<Guard>,
+}
+
+pub struct Guard {
+    /// Everybody can see this: names and values.
+    pub status: Vec<(&'static str, String)>,
+    /// Needed to change something.
+    pub password: String,
 }
 
 #[derive(Debug, PartialEq)]
@@ -175,7 +185,7 @@ pub fn http(request: &[u8], page: &Page) -> Reply {
     };
     let own = core::net::Ipv4Addr::from(ADDRESS).to_string();
     // Phones ask a known page of their maker. Sending them here makes them show the setup page.
-    if header("host") != own {
+    if page.guard.is_none() && header("host") != own {
         return Reply::Send(answer("302 Found", &format!("Location: http://{own}/\r\n"), ""));
     }
     match (method, path) {
@@ -210,6 +220,11 @@ fn settings(body: &[u8], page: &Page) -> Result<Vec<(&'static str, String)>, &'s
             .map_or(&[][..], |(_, value)| value);
         decode(value)
     };
+    if let Some(guard) = &page.guard
+        && field("device_password")? != guard.password
+    {
+        return Err("This is not the password of the device.");
+    }
     let chosen = field("ssid")?;
     let ssid = if chosen.is_empty() {
         field("other")?
@@ -223,22 +238,30 @@ fn settings(body: &[u8], page: &Page) -> Result<Vec<(&'static str, String)>, &'s
     if !password.is_empty() && !(8..=63).contains(&password.len()) {
         return Err("A Wi-Fi password has 8 to 63 characters.");
     }
-    if password.is_empty() && page.networks.iter().any(|n| n.ssid == ssid && !n.open) {
+    let keep = password.is_empty() && ssid == page.current;
+    if password.is_empty() && !keep && page.networks.iter().any(|n| n.ssid == ssid && !n.open) {
         return Err("This network needs a password.");
     }
-    let mut settings = Vec::from([("wifi_ssid", ssid), ("wifi_password", password)]);
-    if page.first_time {
-        let host = field("host")?;
-        let host = host.trim().trim_start_matches("https://").trim_end_matches('/');
-        let key = field("setup_key")?.trim().to_string();
-        let valid = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-');
-        if !host.contains('.') || !host.chars().all(valid) {
-            return Err("Please enter the address of your NetBird server.");
-        }
-        if key.is_empty() {
-            return Err("Please enter a NetBird setup key.");
-        }
-        settings.extend([("host", host.to_string()), ("setup_key", key)]);
+    let host = field("host")?;
+    let host = host.trim().trim_start_matches("https://").trim_end_matches('/');
+    let key = field("setup_key")?.trim().to_string();
+    let name = field("name")?.trim().to_string();
+    let valid = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '-');
+    if !host.contains('.') || !host.chars().all(valid) {
+        return Err("Please enter the address of your NetBird server.");
+    }
+    if key.is_empty() && host != page.host {
+        return Err("Please enter a setup key of this NetBird server.");
+    }
+    if !(1..=32).contains(&name.len()) || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return Err("The name can have up to 32 letters, digits and hyphens.");
+    }
+    let mut settings = Vec::from([("wifi_ssid", ssid), ("host", host.to_string()), ("name", name)]);
+    if !keep {
+        settings.push(("wifi_password", password));
+    }
+    if !key.is_empty() {
+        settings.push(("setup_key", key));
     }
     Ok(settings)
 }
@@ -299,6 +322,8 @@ fieldset{border:0;padding:0;margin:0 0 1.2rem}legend,.l{font-weight:600;margin-b
 input[type=radio]{width:1.2rem;height:1.2rem;accent-color:var(--accent);margin:0}\
 input:not([type=radio]){font:inherit;width:100%;padding:.7rem .8rem;border:1px solid var(--line);border-radius:.6rem;background:none;color:inherit}\
 .n input:not([type=radio]){padding:.4rem .6rem}button{font:inherit;font-weight:600;width:100%;padding:.85rem;border:0;border-radius:.6rem;background:var(--accent);color:#fff}\
+dl{display:grid;grid-template-columns:auto 1fr;gap:.35rem 1rem;margin:0 0 1.6rem;padding:.8rem;border-radius:.6rem;background:var(--soft)}\
+dt{opacity:.7}dd{margin:0;overflow-wrap:anywhere}.h{font-size:.9rem;opacity:.7;margin:.35rem 0 0}\
 .e{background:#e0313122;border:1px solid #e03131;border-radius:.6rem;padding:.7rem .8rem;margin-bottom:1.2rem}</style>";
 
 fn page_head(page: &Page) -> String {
@@ -315,10 +340,18 @@ fn form(page: &Page, problem: &str) -> String {
     if !problem.is_empty() {
         out += &format!("<p class=e role=alert>{problem}</p>");
     }
+    if let Some(guard) = &page.guard {
+        out += "<dl>";
+        for (name, value) in &guard.status {
+            out += &format!("<dt>{name}</dt><dd>{}</dd>", escape(value));
+        }
+        out += "</dl>";
+    }
     out += "<form method=post action=\"/\" autocomplete=off><fieldset><legend>Wi-Fi network</legend>";
     for network in &page.networks {
         let ssid = escape(&network.ssid);
         let signal = match network.signal {
+            _ if page.guard.is_some() => "connected",
             -60.. => "strong",
             -75.. => "good",
             _ => "weak",
@@ -335,37 +368,61 @@ fn form(page: &Page, problem: &str) -> String {
     }
     out += "<label class=n><input type=radio name=ssid value=\"\"><b><input name=other maxlength=32 \
             placeholder=\"Other network\" aria-label=\"Name of another network\" autocapitalize=none \
-            oninput=\"this.closest('label').querySelector('[type=radio]').checked=true\"></b></label></fieldset>\
-            <fieldset><label class=l for=p>Password</label><input id=p name=password type=password maxlength=63 \
-            autocomplete=off></fieldset>";
-    if page.first_time {
-        out += "<fieldset><label class=l for=h>NetBird server</label><input id=h name=host \
-                placeholder=netbird.example.com autocapitalize=none inputmode=url></fieldset>\
-                <fieldset><label class=l for=k>NetBird setup key</label><input id=k name=setup_key \
-                autocapitalize=none></fieldset>";
+            oninput=\"this.closest('label').querySelector('[type=radio]').checked=true\"></b></label></fieldset>";
+    let old = !page.current.is_empty();
+    let hint = |text: &str| {
+        if old {
+            format!("<p class=h>{text}</p>")
+        } else {
+            String::new()
+        }
+    };
+    out += &format!(
+        "<fieldset><label class=l for=p>Wi-Fi password</label><input id=p name=password type=password minlength=8 maxlength=63 \
+         autocomplete=off>{}</fieldset>\
+         <fieldset><label class=l for=h>NetBird server</label><input id=h name=host value=\"{}\" \
+         placeholder=netbird.example.com autocapitalize=none inputmode=url required></fieldset>\
+         <fieldset><label class=l for=k>NetBird setup key</label><input id=k name=setup_key \
+         autocapitalize=none{}>{}</fieldset>\
+         <fieldset><label class=l for=n>Name of the device</label><input id=n name=name value=\"{}\" maxlength=32 \
+         pattern=\"[A-Za-z0-9\\-]+\" autocapitalize=none required></fieldset>",
+        hint("Leave it empty to keep the current one."),
+        escape(&page.host),
+        if old { "" } else { " required" },
+        hint("Only needed for another server."),
+        escape(&page.device),
+    );
+    if page.guard.is_some() {
+        out += "<fieldset><label class=l for=d>Device password</label><input id=d name=device_password \
+                type=password autocomplete=off required><p class=h>The one of its setup network.</p></fieldset>";
     }
     out + "<button>Save and connect</button></form>"
 }
 
 fn done(page: &Page, ssid: &str) -> String {
-    format!(
-        "{}<p>Saved</p><p>The device now connects to <b>{}</b> and this network disappears.</p>\
-         <p>If that does not work, the setup network comes back after a few minutes.</p>",
-        page_head(page),
-        escape(ssid)
-    )
+    let next = if page.guard.is_some() && ssid == page.current {
+        "<p>The device restarts. <a href=\"/\">Look again</a> in about 20 seconds.</p>".into()
+    } else {
+        format!(
+            "<p>The device now connects to <b>{}</b>.</p>\
+             <p>If that does not work, its setup network opens after a few minutes.</p>",
+            escape(ssid)
+        )
+    };
+    format!("{}<p>Saved</p>{next}", page_head(page))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn page(first_time: bool) -> Page {
+    fn page(set_up: bool) -> Page {
         let network = |ssid: &str, open| Network {
             ssid: ssid.into(),
             signal: -50,
             open,
         };
+        let known = |text: &str| if set_up { text.into() } else { String::new() };
         Page {
             device: "node".into(),
             reason: "Why",
@@ -373,17 +430,25 @@ mod tests {
                 network("Home & \"Garden\"", false),
                 network("<script>x</script>", true)
             ],
-            current: "Home & \"Garden\"".into(),
-            first_time,
+            current: known("Home & \"Garden\""),
+            host: known("nb.example.com"),
+            guard: None,
         }
     }
 
-    fn post(body: &str, first_time: bool) -> Reply {
+    fn post_to(page: &Page, body: &str) -> Reply {
         let head = format!(
             "POST / HTTP/1.1\r\nHOST: 192.168.4.1\r\nContent-Length: {}\r\n\r\n",
             body.len()
         );
-        http((head + body).as_bytes(), &page(first_time))
+        http((head + body).as_bytes(), page)
+    }
+
+    fn saved(page: &Page, body: &str) -> Vec<(&'static str, String)> {
+        match post_to(page, body) {
+            Reply::Save(_, settings) => settings,
+            other => panic!("{}", text(other)),
+        }
     }
 
     fn text(reply: Reply) -> String {
@@ -395,61 +460,95 @@ mod tests {
 
     #[test]
     fn saves_what_was_entered() {
-        let Reply::Save(_, settings) = post(
-            "ssid=Home+%26+%22Garden%22&other=&password=p%C3%A4ss+w%3Drd",
-            false,
-        ) else {
-            panic!()
-        };
+        // The first setup.
         assert_eq!(
-            settings,
+            saved(
+                &page(false),
+                "ssid=&other=Hidden&password=p%C3%A4ss+w%3Drd&host=https%3A%2F%2Fnb.example.com%2F&setup_key=+K+&name=c3"
+            ),
             [
-                ("wifi_ssid", "Home & \"Garden\"".into()),
-                ("wifi_password", "päss w=rd".into())
+                ("wifi_ssid", "Hidden".into()),
+                ("host", "nb.example.com".into()),
+                ("name", "c3".into()),
+                ("wifi_password", "päss w=rd".into()),
+                ("setup_key", "K".into()),
             ]
         );
-        let Reply::Save(_, settings) = post(
-            "ssid=&other=Hidden&password=12345678&host=https%3A%2F%2Fnb.example.com%2F&setup_key=+K+",
-            true,
-        ) else {
-            panic!()
-        };
-        assert_eq!(settings[0].1, "Hidden");
+        // What stays empty stays as it is.
         assert_eq!(
-            settings[2..],
-            [("host", "nb.example.com".into()), ("setup_key", "K".into())]
+            saved(
+                &page(true),
+                "ssid=Home+%26+%22Garden%22&other=&password=&host=nb.example.com&setup_key=&name=new"
+            ),
+            [
+                ("wifi_ssid", "Home & \"Garden\"".into()),
+                ("host", "nb.example.com".into()),
+                ("name", "new".into()),
+            ]
         );
+        // An open network, so the old password has to go.
+        let settings = saved(
+            &page(true),
+            "ssid=%3Cscript%3Ex%3C%2Fscript%3E&password=&host=nb.example.com&name=n",
+        );
+        assert_eq!(settings[3], ("wifi_password", String::new()));
     }
 
     #[test]
     fn refuses_nonsense() {
+        const REST: &str = "&host=nb.example.com&setup_key=K&name=n";
         for body in [
             "",
             "ssid=&other=&password=12345678",
             "ssid=A&password=short",
-            "ssid=Home+%26+%22Garden%22&password=",
             "ssid=A&password=12345678%0Ahost%3Devil.example", // would add a setting
             "ssid=A%0",
             "ssid=A%FF&password=12345678",
+            // This one is locked, and its password is not known yet.
+            "ssid=Home+%26+%22Garden%22&password=",
         ] {
-            assert!(text(post(body, false)).contains("class=e role=alert"), "{body}");
+            let reply = text(post_to(&page(false), &format!("{body}{REST}")));
+            assert!(reply.contains("class=e role=alert"), "{body}");
         }
-        assert!(
-            text(post("ssid=A&password=12345678&host=evil%2Fx.y&setup_key=K", true)).contains("role=alert")
-        );
-        // Nobody can change the server once the device is set up.
-        let Reply::Save(_, settings) = post("ssid=A&password=12345678&host=evil.example&setup_key=K", false)
-        else {
-            panic!()
-        };
-        assert_eq!(settings.len(), 2);
+        for rest in [
+            "&host=evil%2Fx.y&setup_key=K&name=n",
+            "&host=&setup_key=K&name=n",
+            "&host=other.example.com&setup_key=&name=n",
+            "&host=nb.example.com&setup_key=K&name=",
+            "&host=nb.example.com&setup_key=K&name=a.b",
+            "&host=nb.example.com&setup_key=K&name=a%0Ahost%3Dx.y",
+        ] {
+            let reply = text(post_to(&page(true), &format!("ssid=A&password=12345678{rest}")));
+            assert!(reply.contains("class=e role=alert"), "{rest}");
+        }
+    }
+
+    #[test]
+    fn needs_the_password_outside_of_the_setup_network() {
+        let mut page = page(true);
+        page.guard = Some(Guard {
+            status: std::vec![("NetBird", "<b>".into())],
+            password: "secret77".into(),
+        });
+        let html = text(http(b"GET / HTTP/1.1\r\nHost: 10.0.0.9\r\n\r\n", &page));
+        assert!(html.starts_with("HTTP/1.1 200") && html.contains("<dt>NetBird</dt><dd>&lt;b&gt;</dd>"));
+        assert!(!html.contains("secret77"));
+        let body = "ssid=A&password=12345678&host=nb.example.com&name=n";
+        for wrong in [
+            "",
+            "&device_password=",
+            "&device_password=secret7",
+            "&device_password=Secret77",
+        ] {
+            assert!(text(post_to(&page, &format!("{body}{wrong}"))).contains("role=alert"));
+        }
+        assert_eq!(saved(&page, &format!("{body}&device_password=secret77")).len(), 4);
     }
 
     #[test]
     fn page_is_safe_and_found_by_phones() {
-        let html = text(http(b"GET / HTTP/1.1\r\nHost: 192.168.4.1\r\n\r\n", &page(false)));
+        let html = text(http(b"GET / HTTP/1.1\r\nHost: 192.168.4.1\r\n\r\n", &page(true)));
         assert!(html.contains("Home &amp; &quot;Garden&quot;") && !html.contains("<script>"));
-        assert!(!html.contains("setup_key"));
         let phone = text(http(
             b"GET /generate_204 HTTP/1.1\r\nHost: connectivitycheck.gstatic.com\r\n\r\n",
             &page(false),

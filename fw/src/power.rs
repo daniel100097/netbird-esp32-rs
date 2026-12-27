@@ -7,12 +7,7 @@
 use alloc::{format, string::String};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 
-use esp_hal::{
-    peripherals::{LP_WDT, USB_DEVICE},
-    rtc_cntl::SocResetReason,
-    system::reset_reason,
-    timer::Timer,
-};
+use esp_hal::{peripherals::USB_DEVICE, rtc_cntl::SocResetReason, system::reset_reason, timer::Timer};
 use esp_println::println;
 use esp_radio::wifi::{PowerSaveMode, WifiController};
 use netbird_net::{Shared, now};
@@ -49,9 +44,10 @@ pub fn has_usb_host() -> bool {
 }
 
 /// The watchdog normally pauses during sleep. Then nothing would help if the chip did not wake up.
+#[cfg(feature = "esp32c6")]
 pub fn watch_sleep_too() {
     const UNLOCK: u32 = 0x50D8_3AA1;
-    let watchdog = LP_WDT::regs();
+    let watchdog = esp_hal::peripherals::LP_WDT::regs();
     // SAFETY: these are the documented values that open and close the write protection.
     watchdog.wdtwprotect().write(|w| unsafe { w.bits(UNLOCK) });
     watchdog
@@ -93,7 +89,7 @@ impl Saver {
         // After a hang it stays awake until the next start, sleeping could have been the reason.
         let hung = matches!(
             reset_reason(),
-            Some(SocResetReason::CoreRtcWdt | SocResetReason::SysRtcWdt | SocResetReason::Cpu0RtcWdt)
+            Some(SocResetReason::CoreRtcWdt | SocResetReason::SysRtcWdt)
         );
         let save = !hung && now() - self.changed >= IDLE_MS;
         if save == self.saving {
@@ -109,7 +105,9 @@ impl Saver {
             return;
         }
         self.saving = save;
-        TRIED.fetch_or(save, Relaxed);
+        if save {
+            TRIED.store(true, Relaxed);
+        }
         SAVING_SINCE.store(if save { seconds().max(1) } else { 0 }, Relaxed);
         println!("power saving: {}", if save { "on" } else { "off" });
     }

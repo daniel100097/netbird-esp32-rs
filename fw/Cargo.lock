@@ -1090,7 +1090,9 @@ dependencies = [
  "esp-hal",
  "esp-metadata-generated",
  "esp-sync",
+ "esp-wifi-sys-esp32c3",
  "esp-wifi-sys-esp32c6",
+ "esp32c3",
  "esp32c6",
 ]
 
@@ -1141,6 +1143,7 @@ dependencies = [
  "esp-wifi-sys-esp32s2",
  "esp-wifi-sys-esp32s3",
  "esp-wifi-sys-esp32s31",
+ "esp32c3",
  "esp32c6",
  "instability",
  "num-derive",
@@ -1179,6 +1182,7 @@ checksum = "42cdf84a2235074b9a03b9effd92d86f71cd6585991d96694f6f2b6f937a6d0b"
 dependencies = [
  "document-features",
  "esp-metadata-generated",
+ "esp32c3",
  "esp32c6",
 ]
 
@@ -1405,6 +1409,7 @@ dependencies = [
  "log",
  "netbird-core",
  "netbird-net",
+ "spin",
  "static_cell",
 ]
 
@@ -2407,6 +2412,9 @@ name = "spin"
 version = "0.9.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
+dependencies = [
+ "portable-atomic",
+]
 
 [[package]]
 name = "spki"

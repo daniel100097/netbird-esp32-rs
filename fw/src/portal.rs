@@ -1,9 +1,14 @@
-//! The setup network: an own Wi-Fi with a page to choose another one, see `netbird_core::portal`.
+//! The setup network, an own Wi-Fi with a page for the settings, and the same page in the normal one. See
+//! `netbird_core::portal`.
 
-use alloc::{format, string::String, vec::Vec};
+use alloc::{
+    format,
+    string::{String, ToString},
+    vec::Vec,
+};
 use core::cell::{Cell, RefCell};
 
-use embassy_futures::join::{join3, join5};
+use embassy_futures::join::{join, join3, join5};
 use embassy_net::{
     IpListenEndpoint, Ipv4Address, Ipv4Cidr, Stack, StackResources, StaticConfigV4,
     tcp::TcpSocket,
@@ -16,11 +21,11 @@ use esp_radio::wifi::{
     AuthenticationMethod, AuthenticationMethodConfig, Config as WifiConfig, Interface, WifiController,
     ap::AccessPointConfig, scan::ScanConfig, sta::StationConfig,
 };
-use netbird_core::portal::{self, Leases, Network, Page, Reply};
-use netbird_net::now;
+use netbird_core::portal::{self, Guard, Leases, Network, Page, Reply};
+use netbird_net::{Shared, now};
 use static_cell::StaticCell;
 
-use crate::{Console, random, settings::Settings};
+use crate::{Console, ota::SharedFlash, random, settings::Settings};
 
 /// Without a visitor for this long the device tries its Wi-Fi again.
 const IDLE_MS: u64 = 5 * 60 * 1000;
@@ -36,7 +41,7 @@ pub enum Reason {
 impl Reason {
     fn text(self) -> &'static str {
         match self {
-            Self::Asked => "Choose the Wi-Fi for this device.",
+            Self::Asked => "Settings of this NetBird exit node.",
             Self::Unreachable => "The Wi-Fi in the settings cannot be reached.",
             Self::Refused => "The Wi-Fi in the settings refused the password.",
             Self::NotSetUp => "This device has not been set up yet.",
@@ -72,12 +77,7 @@ pub fn requested() -> Option<Reason> {
 
 /// Name of the setup network.
 pub fn ssid(settings: &Settings) -> String {
-    let mut name: String = settings
-        .get("name")
-        .unwrap_or("exit-node")
-        .chars()
-        .filter(char::is_ascii)
-        .collect();
+    let mut name: String = settings.name().chars().filter(char::is_ascii).collect();
     name.truncate(26);
     name + "-setup"
 }
@@ -141,13 +141,14 @@ pub async fn run(wifi: WIFI<'static>, mut console: Console, mut watchdog: Rwdt, 
         u64::from_le_bytes(seed),
     );
     let page = Page {
-        device: console.settings.get("name").unwrap_or("exit-node").into(),
+        device: console.settings.name().into(),
         reason: reason.text(),
         networks,
         current: console.settings.get("wifi_ssid").unwrap_or("").into(),
-        first_time: console.settings.get("host").is_none(),
+        host: console.settings.get("host").unwrap_or("").into(),
+        guard: None,
     };
-    let first_time = page.first_time;
+    let first_time = page.host.is_empty() || page.current.is_empty();
     let (console, visited) = (RefCell::new(console), Cell::new(now()));
 
     let house_keeping = async {
@@ -161,7 +162,16 @@ pub async fn run(wifi: WIFI<'static>, mut console: Console, mut watchdog: Rwdt, 
             }
         }
     };
-    let http = || serve_http(stack, &page, &console, &visited);
+    let http = || {
+        serve_http(
+            stack,
+            |request| {
+                visited.set(now());
+                portal::http(request, &page)
+            },
+            |settings| console.borrow_mut().change(settings),
+        )
+    };
     // Phones open several connections at once.
     let pages = join3(http(), http(), http());
     join5(
@@ -198,7 +208,62 @@ async fn scan(wifi: &mut WifiController<'static>) -> Vec<Network> {
     networks
 }
 
-async fn serve_http(stack: Stack<'static>, page: &Page, console: &RefCell<Console>, visited: &Cell<u64>) {
+/// Offers the page in the normal network.
+#[embassy_executor::task]
+pub async fn serve_page(stack: Stack<'static>, shared: &'static Shared, flash: SharedFlash) {
+    let settings = Settings::load(&mut flash.borrow_mut());
+    let page = || {
+        let get = |key| settings.get(key).unwrap_or("").to_string();
+        let s = shared.node.borrow().status(now());
+        let yes = |yes| if yes { "yes" } else { "no" }.to_string();
+        let minutes = now() / 60_000;
+        let network = Network {
+            ssid: get("wifi_ssid"),
+            signal: 0,
+            open: false,
+        };
+        Page {
+            device: settings.name().into(),
+            reason: "Settings of this NetBird exit node.",
+            networks: Vec::from([network]),
+            current: get("wifi_ssid"),
+            host: get("host"),
+            guard: Some(Guard {
+                status: Vec::from([
+                    ("Connected to NetBird", yes(s.synced && s.relay)),
+                    ("Address in NetBird", crate::address(s.address.map(|a| a.ip))),
+                    ("Works as exit node", yes(s.routes.iter().any(|r| r.bits == 0))),
+                    ("Devices", format!("{} of {} connected", s.peers_up, s.peers)),
+                    ("Running for", format!("{} h {} min", minutes / 60, minutes % 60)),
+                    ("Firmware", env!("BUILD").into()),
+                ]),
+                password: get("portal_password"),
+            }),
+        }
+    };
+    let http = || {
+        serve_http(
+            stack,
+            |request| portal::http(request, &page()),
+            |changed| {
+                let mut settings = Settings::load(&mut flash.borrow_mut());
+                for (key, value) in changed {
+                    settings.set(key, &value);
+                }
+                settings.save(&mut flash.borrow_mut())
+            },
+        )
+    };
+    // Browsers open a second connection in advance.
+    join(http(), http()).await;
+}
+
+/// Serves one connection after the other. `save` returns whether it worked, then the device restarts.
+async fn serve_http(
+    stack: Stack<'static>,
+    answer: impl Fn(&[u8]) -> Reply,
+    save: impl Fn(Vec<(&'static str, String)>) -> bool,
+) {
     let (mut rx, mut tx) = (alloc::vec![0; 1024], alloc::vec![0; 2048]);
     loop {
         let mut socket = TcpSocket::new(stack, &mut rx, &mut tx);
@@ -210,19 +275,18 @@ async fn serve_http(stack: Stack<'static>, page: &Page, console: &RefCell<Consol
         {
             continue;
         }
-        visited.set(now());
         let (mut request, mut buffer) = (Vec::new(), [0; 512]);
-        let (answer, settings) = loop {
-            match portal::http(&request, page) {
+        let (text, settings) = loop {
+            match answer(&request) {
                 Reply::Wait => match socket.read(&mut buffer).await {
                     Ok(len @ 1..) => request.extend_from_slice(&buffer[..len]),
                     _ => break (Vec::new(), None),
                 },
-                Reply::Send(answer) => break (answer, None),
-                Reply::Save(answer, settings) => break (answer, Some(settings)),
+                Reply::Send(text) => break (text, None),
+                Reply::Save(text, settings) => break (text, Some(settings)),
             }
         };
-        let mut rest = &answer[..];
+        let mut rest = &text[..];
         while !rest.is_empty() {
             match socket.write(rest).await {
                 Ok(len @ 1..) => rest = &rest[len..],
@@ -232,12 +296,7 @@ async fn serve_http(stack: Stack<'static>, page: &Page, console: &RefCell<Consol
         socket.close();
         let _ = with_timeout(Duration::from_secs(2), socket.flush()).await;
         if let Some(settings) = settings {
-            let mut console = console.borrow_mut();
-            for (key, value) in settings {
-                console.settings.set(key, &value);
-            }
-            let saved = console.store();
-            println!("new settings from the setup page, saved: {saved}");
+            println!("new settings from the page, saved: {}", save(settings));
             software_reset();
         }
     }

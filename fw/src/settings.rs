@@ -62,6 +62,11 @@ impl Settings {
         self.0.get(key).map(String::as_str).filter(|v| !v.is_empty())
     }
 
+    /// Name of the device.
+    pub fn name(&self) -> &str {
+        self.get("name").unwrap_or(crate::board::NAME)
+    }
+
     pub fn set(&mut self, key: &str, value: &str) {
         self.0.insert(key.to_string(), value.to_string());
     }
