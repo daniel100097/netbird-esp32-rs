@@ -183,9 +183,14 @@ impl Node {
         &self.name
     }
 
-    /// Handshakes carry the time, and it must never go backwards.
+    /// Handshakes carry the time.
     pub fn set_clock(&mut self, now: u64, unix_ms: u64) {
         self.clock = unix_ms.saturating_sub(now);
+    }
+
+    /// The wall clock.
+    pub fn unix_ms(&self, now: u64) -> u64 {
+        now + self.clock
     }
 
     pub fn status(&self, now: u64) -> Status {

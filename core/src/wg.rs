@@ -241,6 +241,8 @@ pub struct Tunnel {
     /// As responder: new keys, unused until the peer has used them.
     next: Option<Session>,
     last_timestamp: [u8; 12],
+    /// The wall clock in our last handshake.
+    sent_unix_ms: u64,
     queue: Vec<Vec<u8>>,
     rng: Rng,
 }
@@ -257,6 +259,7 @@ impl Tunnel {
             previous: None,
             next: None,
             last_timestamp: [0; 12],
+            sent_unix_ms: 0,
             queue: Vec::new(),
             rng,
         }
@@ -292,6 +295,9 @@ impl Tunnel {
         let key = noise.mix_secret(ephemeral.diffie_hellman(&self.peer).as_bytes());
         let sealed_static = noise.seal(&key, keys.public.as_bytes());
         let key = noise.mix_secret(&self.static_secret);
+        // Peers ignore a handshake that is not newer than the last one, but a clock can be set back.
+        let unix_ms = unix_ms.max(self.sent_unix_ms + 1);
+        self.sent_unix_ms = unix_ms;
         // TAI64N
         let mut timestamp = [0; 12];
         timestamp[..8].copy_from_slice(&((1 << 62) + 10 + unix_ms / 1000).to_be_bytes());
@@ -557,6 +563,19 @@ pub mod tests {
         assert_eq!(to_b.len(), 1);
         a.tick(&a_keys, REJECT_AFTER_MS, 0, &mut to_b);
         assert!(!a.is_up(REJECT_AFTER_MS));
+    }
+
+    #[test]
+    fn connects_after_the_clock_was_set_back() {
+        let (a_keys, b_keys) = (Keys::new([1; 32]), Keys::new([2; 32]));
+        let mut a = Tunnel::new(&a_keys, b_keys.public.to_bytes(), rng);
+        let mut b = Tunnel::new(&b_keys, a_keys.public.to_bytes(), rng);
+        for (now, unix_ms) in [(0, 1_000_000), (RETRY_MS, 910_000), (2 * RETRY_MS, 915_000)] {
+            let (mut to_a, mut to_b) = (Vec::new(), Vec::new());
+            a.connect(&a_keys, now, unix_ms, &mut to_b);
+            b.receive(&b_keys, now, &to_b[0], &mut to_a);
+            assert_eq!(to_a.len(), 1, "no answer at {now}");
+        }
     }
 
     #[test]

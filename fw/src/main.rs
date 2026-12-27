@@ -250,7 +250,8 @@ async fn main(spawner: Spawner) -> ! {
                 trial = false;
                 shared.node.borrow_mut().updater = updater.take();
             }
-            let text = describe(shared) + &meter.describe();
+            let time = shared.node.borrow().unix_ms(now()) / 1000;
+            let text = alloc::format!("{}{}, time {time}", describe(shared), meter.describe());
             if let Some(updater) = &mut shared.node.borrow_mut().updater {
                 updater.status = text;
             }
@@ -273,7 +274,8 @@ async fn main(spawner: Spawner) -> ! {
     };
     let clock = async {
         loop {
-            Timer::after_secs(3600).await;
+            // While the chip sleeps, its clock is 2 to 3 % too fast.
+            Timer::after_secs(600).await;
             set_clock(stack, shared).await;
         }
     };
