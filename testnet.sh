@@ -4,7 +4,7 @@
 #   testnet.sh node    runs our client (nbt-node) and makes it the exit node
 #   testnet.sh down
 # With PUBLISH=ADDRESS:PORT the server can also be reached from outside, for tests with the chip:
-# tools/flash.sh exit-node with TESTNET=ADDRESS:PORT uses it, with the settings from $STATE.
+# tools/flash.sh with TESTNET=ADDRESS:PORT uses it, with the settings from $STATE.
 # nbt-web stands for the internet, only nbt-node can reach it. State goes to $STATE, all throwaway.
 set -euo pipefail
 version=0.85.2
